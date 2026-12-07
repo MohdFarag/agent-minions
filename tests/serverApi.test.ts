@@ -20,7 +20,7 @@ afterEach(async () => {
 });
 
 describe("httpServer + MonitorStore API", () => {
-  it("handles Star-Office status pushes, structured delegation events, and WebSocket broadcasts", async () => {
+  it("handles status pushes, structured delegation events, quotas, and WS notifications", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "am-srv-test-"));
     tempDirs.push(dataDir);
 
@@ -35,8 +35,8 @@ describe("httpServer + MonitorStore API", () => {
           authenticated: null,
           version: "1.5.25",
           path: "/usr/bin/agy",
-          color: "#38bdf8",
-          accentColor: "#bae6fd",
+          color: "#3A6EA5",
+          accentColor: "#7AB0E2",
           role: "Orchestrator",
           lanes: ["ui"],
           state: "idle",
@@ -46,6 +46,7 @@ describe("httpServer + MonitorStore API", () => {
           activePids: [],
           lastSeenAt: null,
           stats: { completed: 0, failed: 0, timedOut: 0, active: 0 },
+          quota: null,
         },
         {
           id: "codex",
@@ -55,8 +56,8 @@ describe("httpServer + MonitorStore API", () => {
           authenticated: true,
           version: "0.172.0",
           path: "/usr/bin/codex",
-          color: "#22c55e",
-          accentColor: "#86efac",
+          color: "#3D7A52",
+          accentColor: "#72B086",
           role: "Worker",
           lanes: ["feature"],
           state: "idle",
@@ -66,6 +67,7 @@ describe("httpServer + MonitorStore API", () => {
           activePids: [],
           lastSeenAt: null,
           stats: { completed: 0, failed: 0, timedOut: 0, active: 0 },
+          quota: null,
         },
       ],
       [{ name: "feature", implementer: "codex", source: "global" }],
@@ -82,8 +84,7 @@ describe("httpServer + MonitorStore API", () => {
 
     const base = `http://127.0.0.1:${handle.port}`;
 
-    // Connect WebSocket and verify initial snapshot arrives
-    const wsMessages: unknown[] = [];
+    const wsMessages: Array<{ type: string; payload: Record<string, unknown> }> = [];
     const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/ws`);
     await new Promise<void>((resolve, reject) => {
       ws.once("message", (raw) => {
@@ -94,6 +95,28 @@ describe("httpServer + MonitorStore API", () => {
     });
     expect(wsMessages).toHaveLength(1);
 
+    ws.on("message", (raw) => {
+      wsMessages.push(JSON.parse(raw.toString()));
+    });
+
+    // Test POST /api/quota
+    const quotaRes = await fetch(`${base}/api/quota`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        quotas: {
+          agy: {
+            source: "cli",
+            updatedAt: new Date().toISOString(),
+            primaryRemainingPct: 42,
+            summary: "42% Weekly",
+            windows: [{ label: "Gemini · Weekly", remainingPct: 42 }],
+          },
+        },
+      }),
+    });
+    expect(quotaRes.status).toBe(200);
+
     // Test Star-Office-compatible /api/status
     const starRes = await fetch(`${base}/api/status`, {
       method: "POST",
@@ -102,7 +125,7 @@ describe("httpServer + MonitorStore API", () => {
     });
     expect(starRes.status).toBe(200);
 
-    // Test structured delegation start -> end
+    // Test structured delegation start -> end + notification emission
     const startRes = await fetch(`${base}/api/events`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -121,6 +144,7 @@ describe("httpServer + MonitorStore API", () => {
     expect(snap.summary.activeDelegations).toBe(1);
     const agyRunning = snap.agents.find((a: { id: string }) => a.id === "agy");
     expect(agyRunning.state).toBe("delegating");
+    expect(agyRunning.quota.primaryRemainingPct).toBe(42);
 
     const endRes = await fetch(`${base}/api/events`, {
       method: "POST",
@@ -136,11 +160,20 @@ describe("httpServer + MonitorStore API", () => {
     });
     expect(endRes.status).toBe(200);
 
+    // Trigger explicit test notification endpoint
+    const testNotifRes = await fetch(`${base}/api/notifications/test`, { method: "POST" });
+    expect(testNotifRes.status).toBe(200);
+
+    await new Promise((r) => setTimeout(r, 80));
+
     snap = await (await fetch(`${base}/api/snapshot`)).json();
     expect(snap.summary.completedTasks).toBe(1);
     expect(snap.edges.some((e: { taskId: string }) => e.taskId === "t-100")).toBe(true);
 
-    // Verify persistence across new store instance
+    const notifMessages = wsMessages.filter((m) => m.type === "notification");
+    expect(notifMessages.length).toBeGreaterThanOrEqual(2);
+    expect(notifMessages.some((m) => m.payload.taskId === "t-100")).toBe(true);
+
     const reloaded = new MonitorStore({ dataDir });
     expect(reloaded.getSnapshot().tasks.some((t) => t.id === "t-100")).toBe(true);
 

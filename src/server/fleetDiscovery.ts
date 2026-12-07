@@ -348,6 +348,7 @@ export async function discoverFleet(cwd?: string): Promise<{
         timedOut: 0,
         active: 0,
       },
+      quota: null,
     };
   };
 

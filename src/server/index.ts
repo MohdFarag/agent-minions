@@ -7,6 +7,7 @@ import { DemoSimulator } from "./demoSimulator.js";
 import { discoverFleet } from "./fleetDiscovery.js";
 import { startHttpServer } from "./httpServer.js";
 import { scanProcesses } from "./processScanner.js";
+import { collectAllQuotas } from "./quotaCollector.js";
 import { MonitorStore } from "./store.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -62,9 +63,19 @@ Usage:
   });
   const demo = new DemoSimulator(store);
 
+  const refreshQuotas = async () => {
+    const quotas = await collectAllQuotas({
+      agents: store.getFleetAgents(),
+      tasks: store.getTasksForQuota(),
+      pushedQuotas: store.getPushedQuotas(),
+    });
+    store.setQuotas(quotas);
+  };
+
   const refreshFleet = async () => {
     const { agents, lanes } = await discoverFleet(workCwd);
     store.setFleet(agents, lanes);
+    await refreshQuotas();
   };
 
   await refreshFleet();
@@ -90,8 +101,11 @@ Usage:
   };
 
   await pollNow();
+  await refreshQuotas();
+
   const pollTimer = setInterval(pollNow, 1500);
   const fleetTimer = setInterval(refreshFleet, 30_000);
+  const quotaTimer = setInterval(refreshQuotas, 60_000);
 
   const handle = await startHttpServer({
     store,
@@ -107,6 +121,7 @@ Usage:
   const shutdown = async () => {
     clearInterval(pollTimer);
     clearInterval(fleetTimer);
+    clearInterval(quotaTimer);
     demo.stop();
     await handle.close();
     process.exit(0);

@@ -4,16 +4,18 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import type {
   AgentInfo,
+  AgentQuota,
   AgentState,
   DelegationEdge,
   DelegationTask,
   FleetLane,
   MonitorEvent,
   MonitorSnapshot,
+  NotificationAlert,
   TaskActivity,
   TaskStatus,
 } from "../shared/types.js";
-import type { ParsedRelayArtifact } from "./artifactWatcher.js";
+import { parseChatTurns, type ParsedRelayArtifact } from "./artifactWatcher.js";
 import type { DetectedRelay, ProcessScanResult } from "./processScanner.js";
 
 const MAX_HISTORY_TASKS = 150;
@@ -65,6 +67,8 @@ export class MonitorStore extends EventEmitter {
   private demoMode = false;
   private fleetAgents: AgentInfo[] = [];
   private lanes: FleetLane[] = [];
+  private quotas = new Map<string, AgentQuota>();
+  private pushedQuotas = new Map<string, AgentQuota>();
 
   private processResult: ProcessScanResult = { relays: [], standalone: [], workspaceDirs: [] };
   private artifacts: ParsedRelayArtifact[] = [];
@@ -74,6 +78,7 @@ export class MonitorStore extends EventEmitter {
   private demoTasks = new Map<string, DelegationTask>();
   private apiAgentOverrides = new Map<string, ApiAgentOverride>();
   private knownParentsByDir = new Map<string, string>();
+  private previousRunningTasks = new Map<string, DelegationTask>();
 
   private events: MonitorEvent[] = [];
   private lastRelayKeys = new Set<string>();
@@ -109,6 +114,17 @@ export class MonitorStore extends EventEmitter {
         try {
           const task = JSON.parse(line) as DelegationTask;
           if (task && task.id && task.agentId) {
+            if (!Array.isArray(task.chatTurns)) {
+              task.chatTurns = parseChatTurns({
+                briefFull: task.briefFull,
+                eventsRaw: task.recentLogs?.join("\n"),
+                finalMessage: task.finalMessage,
+                errorMessage: task.errorMessage,
+                agentId: task.agentId,
+                parentAgentId: task.parentAgentId,
+                status: task.status,
+              });
+            }
             this.persistedTasks.set(task.id, task);
             this.lastPersistedIds.add(task.id);
           }
@@ -165,11 +181,81 @@ export class MonitorStore extends EventEmitter {
     }
   }
 
+  private checkCompletedTransitions(tasks: DelegationTask[]): void {
+    const byId = new Map(tasks.map((t) => [t.id, t]));
+    const nextRunning = new Map<string, DelegationTask>();
+
+    for (const task of tasks) {
+      if (task.status === "running") {
+        nextRunning.set(task.id, task);
+      }
+    }
+
+    for (const [id, prevTask] of this.previousRunningTasks) {
+      const current = byId.get(id);
+      if (current && current.status !== "running") {
+        this.emitCompletionAlert(current);
+      } else if (!current && prevTask.source === "process") {
+        // Standalone process exited
+        this.emitCompletionAlert({
+          ...prevTask,
+          status: "completed",
+          finishedAt: new Date().toISOString(),
+        });
+      }
+    }
+
+    this.previousRunningTasks = nextRunning;
+  }
+
+  private emitCompletionAlert(task: DelegationTask): void {
+    const flow = task.parentAgentId ? `${task.parentAgentId} → ${task.agentId}` : task.agentId;
+    const statusLabel =
+      task.status === "completed"
+        ? "finished"
+        : task.status === "timeout"
+          ? "timed out"
+          : task.status === "stalled"
+            ? "stalled"
+            : "failed";
+    const alert: NotificationAlert = {
+      id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      taskId: task.id,
+      agentId: task.agentId,
+      parentAgentId: task.parentAgentId,
+      status: task.status,
+      title: `${flow} ${statusLabel}`,
+      body:
+        task.errorMessage ||
+        task.finalMessage?.split(/\r?\n/)[0] ||
+        task.briefSummary,
+      timestamp: new Date().toISOString(),
+    };
+    this.emit("notification", alert);
+  }
+
+  public emitTestNotification(): NotificationAlert {
+    const alert: NotificationAlert = {
+      id: `notif-test-${Date.now()}`,
+      taskId: "test-notification",
+      agentId: "agy",
+      parentAgentId: "kiro",
+      status: "completed",
+      title: "kiro → agy test alert",
+      body: "Notifications are active. You will be alerted when watched tasks finish.",
+      timestamp: new Date().toISOString(),
+    };
+    this.emit("notification", alert);
+    return alert;
+  }
+
   private scheduleEmit(): void {
     if (this.emitTimer) return;
     this.emitTimer = setTimeout(() => {
       this.emitTimer = null;
-      this.emit("update", this.getSnapshot());
+      const snap = this.getSnapshot();
+      this.checkCompletedTransitions(snap.tasks);
+      this.emit("update", snap);
     }, 60);
   }
 
@@ -178,7 +264,9 @@ export class MonitorStore extends EventEmitter {
       clearTimeout(this.emitTimer);
       this.emitTimer = null;
     }
-    this.emit("update", this.getSnapshot());
+    const snap = this.getSnapshot();
+    this.checkCompletedTransitions(snap.tasks);
+    this.emit("update", snap);
   }
 
   public isDemoMode(): boolean {
@@ -214,6 +302,38 @@ export class MonitorStore extends EventEmitter {
     this.scheduleEmit();
   }
 
+  public setQuotas(quotas: Map<string, AgentQuota>): void {
+    this.quotas = quotas;
+    this.scheduleEmit();
+  }
+
+  public upsertPushedQuotas(record: Record<string, AgentQuota>): void {
+    for (const [agentId, quota] of Object.entries(record)) {
+      if (!quota || typeof quota !== "object") continue;
+      const key = agentId.toLowerCase();
+      const normalized: AgentQuota = {
+        ...quota,
+        source: quota.source || "push",
+        updatedAt: quota.updatedAt || new Date().toISOString(),
+      };
+      this.pushedQuotas.set(key, normalized);
+      this.quotas.set(key, normalized);
+    }
+    this.emitNow();
+  }
+
+  public getPushedQuotas(): Map<string, AgentQuota> {
+    return this.pushedQuotas;
+  }
+
+  public getFleetAgents(): AgentInfo[] {
+    return this.fleetAgents;
+  }
+
+  public getTasksForQuota(): DelegationTask[] {
+    return this.buildTasks();
+  }
+
   public updateProcessesAndArtifacts(
     processResult: ProcessScanResult,
     artifacts: ParsedRelayArtifact[],
@@ -246,7 +366,6 @@ export class MonitorStore extends EventEmitter {
     }
     this.lastRelayKeys = currentRelayKeys;
 
-    // Persist any completed/failed artifact runs
     for (const art of artifacts) {
       if (art.status === "running" || !art.agentId) continue;
       const id = `artifact:${art.artifactDir}`;
@@ -312,18 +431,27 @@ export class MonitorStore extends EventEmitter {
       const taskId = `api-status:${agentId}`;
       const existing = this.apiTasks.get(taskId);
       if (state === "error") {
+        const base = existing || this.makeBaseApiTask(taskId, agentId, null, payload.task, payload.workdir ?? null);
         const failedTask: DelegationTask = {
-          ...(existing || this.makeBaseApiTask(taskId, agentId, null, payload.task, payload.workdir ?? null)),
+          ...base,
           status: "failed",
           activity: "idle",
           finishedAt: new Date().toISOString(),
           errorMessage: detail,
+          chatTurns: parseChatTurns({
+            briefFull: base.briefFull,
+            errorMessage: detail,
+            agentId,
+            status: "failed",
+          }),
         };
         this.apiTasks.delete(taskId);
         this.persistTask({ ...failedTask, id: `api-status:${agentId}:${now}` });
+        this.emitCompletionAlert(failedTask);
       } else {
+        const base = existing || this.makeBaseApiTask(taskId, agentId, null, payload.task, payload.workdir ?? null);
         this.apiTasks.set(taskId, {
-          ...(existing || this.makeBaseApiTask(taskId, agentId, null, payload.task, payload.workdir ?? null)),
+          ...base,
           status: "running",
           activity,
           briefSummary: detail,
@@ -381,12 +509,13 @@ export class MonitorStore extends EventEmitter {
     }
 
     if (payload.type === "dispatch_start") {
+      const brief = payload.brief || "API delegated task";
       const task: DelegationTask = {
         ...this.makeBaseApiTask(
           taskId,
           agentId,
           payload.parentAgentId ?? null,
-          payload.brief || "API delegated task",
+          brief,
           payload.workdir ?? null,
         ),
         lane: payload.lane ?? null,
@@ -394,6 +523,13 @@ export class MonitorStore extends EventEmitter {
         effort: payload.effort ?? null,
         activity: payload.activity || "thinking",
         recentLogs: payload.logLine ? [payload.logLine] : [],
+        chatTurns: parseChatTurns({
+          briefFull: brief,
+          eventsRaw: payload.logLine || undefined,
+          agentId,
+          parentAgentId: payload.parentAgentId ?? null,
+          status: "running",
+        }),
       };
       this.apiTasks.set(taskId, task);
       this.pushEvent({
@@ -414,6 +550,13 @@ export class MonitorStore extends EventEmitter {
         if (payload.activity) existing.activity = payload.activity;
         if (payload.logLine) {
           existing.recentLogs = [...existing.recentLogs.slice(-24), payload.logLine];
+          existing.chatTurns = parseChatTurns({
+            briefFull: existing.briefFull,
+            eventsRaw: existing.recentLogs.join("\n"),
+            agentId: existing.agentId,
+            parentAgentId: existing.parentAgentId,
+            status: "running",
+          });
         }
         this.emitNow();
         return existing;
@@ -432,6 +575,11 @@ export class MonitorStore extends EventEmitter {
           payload.workdir ?? null,
         );
       const status: TaskStatus = payload.status || "completed";
+      const recentLogs = payload.logLine
+        ? [...existing.recentLogs.slice(-24), payload.logLine]
+        : existing.recentLogs;
+      const finalMessage = payload.finalMessage ?? existing.finalMessage;
+      const errorMessage = payload.errorMessage ?? existing.errorMessage;
       const finished: DelegationTask = {
         ...existing,
         status,
@@ -440,14 +588,25 @@ export class MonitorStore extends EventEmitter {
         durationMs: Math.max(0, Date.parse(nowIso) - Date.parse(existing.startedAt)),
         exitCode: payload.exitCode ?? (status === "completed" ? 0 : 1),
         touchedFiles: payload.touchedFiles ?? existing.touchedFiles,
-        finalMessage: payload.finalMessage ?? existing.finalMessage,
-        errorMessage: payload.errorMessage ?? existing.errorMessage,
-        recentLogs: payload.logLine
-          ? [...existing.recentLogs.slice(-24), payload.logLine]
-          : existing.recentLogs,
+        finalMessage,
+        errorMessage,
+        recentLogs,
+        chatTurns: parseChatTurns({
+          briefFull: existing.briefFull,
+          eventsRaw: recentLogs.join("\n"),
+          finalMessage,
+          errorMessage,
+          agentId,
+          parentAgentId: existing.parentAgentId,
+          status,
+        }),
       };
       this.apiTasks.delete(taskId);
       this.persistTask(finished);
+      // Emit completion alert immediately if it didn't come via previousRunningTasks transition
+      if (!this.previousRunningTasks.has(taskId)) {
+        this.emitCompletionAlert(finished);
+      }
       this.pushEvent({
         type: status === "completed" ? "task_completed" : "task_failed",
         agentId,
@@ -516,6 +675,13 @@ export class MonitorStore extends EventEmitter {
       finalMessage: null,
       errorMessage: null,
       recentLogs: [],
+      chatTurns: parseChatTurns({
+        briefFull: brief,
+        agentId,
+        parentAgentId,
+        status: "running",
+      }),
+      tokenUsage: null,
       pid: null,
       artifactDir: null,
     };
@@ -583,6 +749,8 @@ export class MonitorStore extends EventEmitter {
       finalMessage: art.finalMessage,
       errorMessage: art.errorMessage,
       recentLogs: art.recentLogs,
+      chatTurns: art.chatTurns,
+      tokenUsage: art.tokenUsage,
       pid: relay?.pid ?? null,
       artifactDir: art.artifactDir,
     };
@@ -591,12 +759,10 @@ export class MonitorStore extends EventEmitter {
   private buildTasks(): DelegationTask[] {
     const tasks = new Map<string, DelegationTask>();
 
-    // 1. Persisted history
     for (const [id, task] of this.persistedTasks) {
       tasks.set(id, task);
     }
 
-    // 2. Scanned artifacts (including active/completed workspace task folders)
     for (const art of this.artifacts) {
       if (!art.agentId) continue;
       const id = `artifact:${art.artifactDir}`;
@@ -606,18 +772,20 @@ export class MonitorStore extends EventEmitter {
       }
     }
 
-    // 3. Active relays (enriched with matching artifact dir)
     for (const relay of this.processResult.relays) {
       const art = this.findMatchingArtifactForRelay(relay);
       const id = art ? `artifact:${art.artifactDir}` : `relay:${relay.pid}`;
       const startedAt =
         art?.startedAt || new Date(Date.now() - relay.elapsedSec * 1000).toISOString();
+      const parentAgentId =
+        relay.parentAgentId ??
+        (art ? this.knownParentsByDir.get(art.artifactDir) ?? art.parentHint : null);
+      const briefSummary = art?.briefSummary || `Running ${relay.lane || relay.agentId} delegation`;
+
       tasks.set(id, {
         id,
         source: "relay",
-        parentAgentId:
-          relay.parentAgentId ??
-          (art ? this.knownParentsByDir.get(art.artifactDir) ?? art.parentHint : null),
+        parentAgentId,
         agentId: relay.agentId,
         lane: relay.lane ?? art?.lane ?? null,
         model: relay.model ?? art?.model ?? null,
@@ -626,7 +794,7 @@ export class MonitorStore extends EventEmitter {
         activity: art?.activity || "thinking",
         workdir: relay.workdir ?? art?.workdir ?? null,
         repoName: (relay.workdir ?? art?.workdir) ? basename((relay.workdir ?? art?.workdir)!) : null,
-        briefSummary: art?.briefSummary || `Running ${relay.lane || relay.agentId} delegation`,
+        briefSummary,
         briefFull: art?.briefFull ?? null,
         startedAt,
         finishedAt: null,
@@ -636,14 +804,23 @@ export class MonitorStore extends EventEmitter {
         finalMessage: null,
         errorMessage: null,
         recentLogs: art?.recentLogs ?? [],
+        chatTurns:
+          art?.chatTurns ??
+          parseChatTurns({
+            briefFull: briefSummary,
+            agentId: relay.agentId,
+            parentAgentId,
+            status: "running",
+          }),
+        tokenUsage: art?.tokenUsage ?? null,
         pid: relay.pid,
         artifactDir: art?.artifactDir ?? relay.outDir ?? null,
       });
     }
 
-    // 4. Standalone running CLI processes (when not owned by a relay)
     for (const proc of this.processResult.standalone) {
       const id = `proc:${proc.pid}`;
+      const briefSummary = `Interactive ${proc.agentId} session${proc.workdir ? ` in ${basename(proc.workdir)}` : ""}`;
       tasks.set(id, {
         id,
         source: "process",
@@ -656,7 +833,7 @@ export class MonitorStore extends EventEmitter {
         activity: "typing",
         workdir: proc.workdir,
         repoName: proc.workdir ? basename(proc.workdir) : null,
-        briefSummary: `Interactive ${proc.agentId} session${proc.workdir ? ` in ${basename(proc.workdir)}` : ""}`,
+        briefSummary,
         briefFull: proc.args,
         startedAt: new Date(Date.now() - proc.elapsedSec * 1000).toISOString(),
         finishedAt: null,
@@ -666,17 +843,24 @@ export class MonitorStore extends EventEmitter {
         finalMessage: null,
         errorMessage: null,
         recentLogs: [`PID ${proc.pid} · ${proc.args}`],
+        chatTurns: [
+          {
+            id: "turn-1",
+            role: "system",
+            title: "Process Running",
+            content: `PID ${proc.pid}${proc.workdir ? ` · ${proc.workdir}` : ""}`,
+          },
+        ],
+        tokenUsage: null,
         pid: proc.pid,
         artifactDir: null,
       });
     }
 
-    // 5. API active tasks
     for (const [id, task] of this.apiTasks) {
       tasks.set(id, task);
     }
 
-    // 6. Demo tasks (when enabled)
     if (this.demoMode) {
       for (const [id, task] of this.demoTasks) {
         tasks.set(id, task);
@@ -692,7 +876,6 @@ export class MonitorStore extends EventEmitter {
     const tasks = this.buildTasks();
     const now = Date.now();
 
-    // Purge expired API overrides
     for (const [key, ov] of this.apiAgentOverrides) {
       if (ov.expiresAt < now) this.apiAgentOverrides.delete(key);
     }
@@ -703,6 +886,7 @@ export class MonitorStore extends EventEmitter {
         ...base,
         activePids: [],
         stats: { completed: 0, failed: 0, timedOut: 0, active: 0 },
+        quota: this.quotas.get(base.id) || base.quota || null,
       });
     }
 
@@ -728,6 +912,7 @@ export class MonitorStore extends EventEmitter {
           activePids: [],
           lastSeenAt: null,
           stats: { completed: 0, failed: 0, timedOut: 0, active: 0 },
+          quota: this.quotas.get(id) || null,
         };
         agentsMap.set(id, existing);
       }

@@ -30,6 +30,49 @@ export interface AgentStats {
   active: number;
 }
 
+export interface QuotaWindow {
+  label: string;
+  remainingPct: number | null;
+  usedPct?: number | null;
+  resetsAt?: string | null;
+  detail?: string | null;
+}
+
+export interface AgentQuota {
+  source: "cli" | "session" | "runs" | "push" | "unavailable";
+  updatedAt: string;
+  primaryRemainingPct: number | null;
+  summary: string;
+  windows: QuotaWindow[];
+}
+
+export interface ChatTurn {
+  id: string;
+  role: "prompt" | "assistant" | "tool" | "error" | "system";
+  title?: string;
+  content: string;
+  toolName?: string;
+  timestamp?: string;
+}
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number;
+  costUsd?: number | null;
+}
+
+export interface NotificationAlert {
+  id: string;
+  taskId: string;
+  agentId: string;
+  parentAgentId: string | null;
+  status: TaskStatus;
+  title: string;
+  body: string;
+  timestamp: string;
+}
+
 export interface AgentInfo {
   id: string;
   name: string;
@@ -49,6 +92,7 @@ export interface AgentInfo {
   activePids: number[];
   lastSeenAt: string | null;
   stats: AgentStats;
+  quota: AgentQuota | null;
 }
 
 export interface DelegationTask {
@@ -73,6 +117,8 @@ export interface DelegationTask {
   finalMessage: string | null;
   errorMessage: string | null;
   recentLogs: string[];
+  chatTurns: ChatTurn[];
+  tokenUsage?: TokenUsage | null;
   pid: number | null;
   artifactDir: string | null;
 }

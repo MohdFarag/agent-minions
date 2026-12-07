@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { MonitorSnapshot } from "../../shared/types";
+import type { MonitorSnapshot, NotificationAlert } from "../../shared/types";
 
-export function useMonitorSocket() {
+export function useMonitorSocket(options: {
+  onNotification?: (alert: NotificationAlert) => void;
+} = {}) {
   const [snapshot, setSnapshot] = useState<MonitorSnapshot | null>(null);
   const [connected, setConnected] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimer = useRef<number | null>(null);
+  const onNotificationRef = useRef(options.onNotification);
+  onNotificationRef.current = options.onNotification;
 
   const fetchSnapshot = useCallback(async () => {
     try {
@@ -35,9 +39,14 @@ export function useMonitorSocket() {
 
       ws.onmessage = (evt) => {
         try {
-          const parsed = JSON.parse(evt.data) as { type?: string; payload?: MonitorSnapshot };
+          const parsed = JSON.parse(evt.data) as {
+            type?: string;
+            payload?: MonitorSnapshot | NotificationAlert;
+          };
           if (parsed.type === "snapshot" && parsed.payload) {
-            setSnapshot(parsed.payload);
+            setSnapshot(parsed.payload as MonitorSnapshot);
+          } else if (parsed.type === "notification" && parsed.payload) {
+            onNotificationRef.current?.(parsed.payload as NotificationAlert);
           }
         } catch {
           // ignore malformed msg

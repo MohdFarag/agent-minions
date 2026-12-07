@@ -17,6 +17,7 @@ services:
       AGENT_MINIONS_HOST_BIN_DIRS: "/host/usr/bin:/host/usr/local/bin"
       AGENT_MINIONS_DATA_DIR: "/data"
       AGENT_MINIONS_WATCH_DIRS: "${AGENT_MINIONS_WATCH_DIRS:-}"
+      AGENT_MINIONS_NOTIFY_WEBHOOK: "${AGENT_MINIONS_NOTIFY_WEBHOOK:-}"
     volumes:
       - "${HOST_HOME}:${HOST_HOME}:ro"
       - "${HOST_WORK_ROOT:-/mnt}:${HOST_WORK_ROOT:-/mnt}:ro"

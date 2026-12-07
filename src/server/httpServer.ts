@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { extname, join, normalize } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
+import type { AgentQuota, NotificationAlert } from "../shared/types.js";
 import type { DemoSimulator } from "./demoSimulator.js";
 import type { MonitorStore, StarStatusPayload, StructuredEventPayload } from "./store.js";
 
@@ -44,6 +45,23 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   return parsed as Record<string, unknown>;
 }
 
+async function forwardWebhook(webhookUrl: string, alert: NotificationAlert): Promise<void> {
+  if (!webhookUrl) return;
+  try {
+    await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...alert,
+        text: `${alert.title}: ${alert.body}`,
+      }),
+      signal: AbortSignal.timeout(3000),
+    });
+  } catch {
+    // non-fatal webhook error
+  }
+}
+
 export interface ServerHandle {
   server: Server;
   wss: WebSocketServer;
@@ -58,16 +76,18 @@ export async function startHttpServer(options: {
   clientDistDir?: string;
   host?: string;
   port?: number;
+  notifyWebhookUrl?: string;
 }): Promise<ServerHandle> {
   const { store, demo, onRefreshFleet, clientDistDir } = options;
   const host = options.host || "127.0.0.1";
   const requestedPort = options.port ?? 4747;
+  const webhookUrl =
+    options.notifyWebhookUrl ?? process.env.AGENT_MINIONS_NOTIFY_WEBHOOK ?? "";
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
     const pathname = url.pathname;
 
-    // Basic CORS for local tools & hooks
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type");
@@ -91,6 +111,28 @@ export async function startHttpServer(options: {
       if (req.method === "POST" && pathname === "/api/fleet/refresh") {
         await onRefreshFleet();
         sendJson(res, 200, store.getSnapshot());
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/quota") {
+        const body = await readJsonBody(req);
+        if (body.quotas && typeof body.quotas === "object") {
+          store.upsertPushedQuotas(body.quotas as Record<string, AgentQuota>);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        if (typeof body.agentId === "string" && body.quota && typeof body.quota === "object") {
+          store.upsertPushedQuotas({ [body.agentId]: body.quota as AgentQuota });
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        sendJson(res, 400, { error: "Expected { quotas } or { agentId, quota }" });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/notifications/test") {
+        const alert = store.emitTestNotification();
+        sendJson(res, 200, { ok: true, alert });
         return;
       }
 
@@ -140,7 +182,6 @@ export async function startHttpServer(options: {
         return;
       }
 
-      // Static frontend serving (production build)
       if (clientDistDir && existsSync(clientDistDir)) {
         const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
         const safeRel = normalize(rel).replace(/^(\.\.(\/|\\|$))+/, "");
@@ -176,15 +217,27 @@ export async function startHttpServer(options: {
     ws.on("error", () => clients.delete(ws));
   });
 
-  const onUpdate = (snapshot: ReturnType<MonitorStore["getSnapshot"]>) => {
-    const msg = JSON.stringify({ type: "snapshot", payload: snapshot });
+  const broadcast = (msg: string) => {
     for (const ws of clients) {
       if (ws.readyState === ws.OPEN) {
         ws.send(msg);
       }
     }
   };
+
+  const onUpdate = (snapshot: ReturnType<MonitorStore["getSnapshot"]>) => {
+    broadcast(JSON.stringify({ type: "snapshot", payload: snapshot }));
+  };
+
+  const onNotification = (alert: NotificationAlert) => {
+    broadcast(JSON.stringify({ type: "notification", payload: alert }));
+    if (webhookUrl) {
+      void forwardWebhook(webhookUrl, alert);
+    }
+  };
+
   store.on("update", onUpdate);
+  store.on("notification", onNotification);
 
   await new Promise<void>((resolveListen, rejectListen) => {
     server.once("error", rejectListen);
@@ -199,6 +252,7 @@ export async function startHttpServer(options: {
 
   const close = async () => {
     store.removeListener("update", onUpdate);
+    store.removeListener("notification", onNotification);
     for (const ws of clients) {
       ws.close();
     }

@@ -1,5 +1,7 @@
-import React from "react";
+import React, { useState } from "react";
+import { Bell, BellRing } from "lucide-react";
 import type { AgentInfo, DelegationTask, FleetLane, MonitorEvent } from "../../shared/types";
+import { ChatLogView } from "./ChatLogView";
 
 interface InspectorPanelProps {
   agents: AgentInfo[];
@@ -9,6 +11,10 @@ interface InspectorPanelProps {
   events: MonitorEvent[];
   onSelectAgent: (agentId: string) => void;
   onSelectTask: (taskId: string) => void;
+  isWatchingTask: (taskId: string) => boolean;
+  onToggleWatchTask: (taskId: string) => void;
+  isWatchingAgent: (agentId: string) => boolean;
+  onToggleWatchAgent: (agentId: string) => void;
 }
 
 function ledClass(state: AgentInfo["state"]): string {
@@ -34,11 +40,36 @@ function terseState(agent: AgentInfo): { label: string; cls: string } {
   if (agent.state === "working" || agent.state === "reading") {
     return { label: `${Math.max(1, agent.stats.active)}⚡`, cls: "run" };
   }
-  if (agent.stats.completed > 0 && agent.state === "idle") {
-    return { label: "idle", cls: "" };
-  }
   if (!agent.installed) return { label: "off", cls: "" };
+  if (agent.quota && agent.quota.primaryRemainingPct !== null) {
+    return { label: `${agent.quota.primaryRemainingPct}%`, cls: quotaToneClass(agent.quota.primaryRemainingPct) };
+  }
   return { label: "idle", cls: "" };
+}
+
+function quotaToneClass(pct: number | null): string {
+  if (pct === null) return "";
+  if (pct <= 20) return "err";
+  if (pct <= 50) return "orch";
+  return "ok";
+}
+
+function quotaBarColor(pct: number): string {
+  if (pct <= 20) return "var(--vermilion)";
+  if (pct <= 50) return "var(--ochre)";
+  return "var(--olive)";
+}
+
+function formatResetTime(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso) - Date.now();
+  if (Number.isNaN(ms) || ms <= 0) return "";
+  const mins = Math.round(ms / 60_000);
+  if (mins < 60) return `resets ${mins}m`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 48) return `resets ${hrs}h`;
+  const days = Math.round(hrs / 24);
+  return `resets ${days}d`;
 }
 
 function formatDuration(ms: number | null, startedAt: string, status: DelegationTask["status"]): string {
@@ -60,7 +91,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   events,
   onSelectAgent,
   onSelectTask,
+  isWatchingTask,
+  onToggleWatchTask,
+  isWatchingAgent,
+  onToggleWatchAgent,
 }) => {
+  const [logMode, setLogMode] = useState<"chat" | "raw">("chat");
+  const watchingCurrentTask = selectedTask ? isWatchingTask(selectedTask.id) : false;
+  const watchingCurrentAgent = selectedAgent ? isWatchingAgent(selectedAgent.id) : false;
+
+  const taskAgentColor =
+    agents.find((a) => a.id === selectedTask?.agentId)?.color ||
+    selectedAgent?.color ||
+    "#E87A35";
+
   return (
     <aside className="inspector">
       <div className="inspector-scroll">
@@ -74,18 +118,33 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <div className="agent-roster">
             {agents.map((agent) => {
               const st = terseState(agent);
+              const pct = agent.quota?.primaryRemainingPct ?? null;
               return (
                 <button
                   key={agent.id}
                   type="button"
                   className={`roster-tile ${selectedAgent?.id === agent.id ? "selected" : ""}`}
                   onClick={() => onSelectAgent(agent.id)}
+                  title={agent.quota?.summary || agent.statusText}
                 >
-                  <span style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                    <span className={ledClass(agent.state)} />
-                    <span className="roster-name">{agent.name}</span>
-                  </span>
-                  <span className={`roster-state ${st.cls}`}>{st.label}</span>
+                  <div className="roster-tile-top">
+                    <span style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                      <span className={ledClass(agent.state)} />
+                      <span className="roster-name">{agent.name}</span>
+                    </span>
+                    <span className={`roster-state ${st.cls}`}>{st.label}</span>
+                  </div>
+                  {pct !== null && (
+                    <div className="quota-mini-track">
+                      <div
+                        className="quota-mini-fill"
+                        style={{
+                          width: `${Math.max(4, pct)}%`,
+                          background: quotaBarColor(pct),
+                        }}
+                      />
+                    </div>
+                  )}
                 </button>
               );
             })}
@@ -104,19 +163,36 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   ? `${selectedTask.parentAgentId} → ${selectedTask.agentId}`
                   : selectedTask.agentId}
               </span>
-              <span
-                className={`badge ${
-                  selectedTask.status === "completed"
-                    ? "badge-ok"
-                    : selectedTask.status === "running"
-                      ? "badge-run"
-                      : selectedTask.status === "timeout" || selectedTask.status === "stalled"
-                        ? "badge-warn"
-                        : "badge-err"
-                }`}
-              >
-                {selectedTask.status}
-              </span>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                {selectedTask.status === "running" && (
+                  <button
+                    type="button"
+                    className={`watch-btn ${watchingCurrentTask ? "watching" : ""}`}
+                    onClick={() => onToggleWatchTask(selectedTask.id)}
+                    title={
+                      watchingCurrentTask
+                        ? "Alert enabled when this task ends"
+                        : "Notify me when this task ends"
+                    }
+                  >
+                    {watchingCurrentTask ? <BellRing size={11} /> : <Bell size={11} />}
+                    {watchingCurrentTask ? "Watching" : "Notify"}
+                  </button>
+                )}
+                <span
+                  className={`badge ${
+                    selectedTask.status === "completed"
+                      ? "badge-ok"
+                      : selectedTask.status === "running"
+                        ? "badge-run"
+                        : selectedTask.status === "timeout" || selectedTask.status === "stalled"
+                          ? "badge-warn"
+                          : "badge-err"
+                  }`}
+                >
+                  {selectedTask.status}
+                </span>
+              </div>
             </div>
 
             <div className="run-title">{selectedTask.briefSummary}</div>
@@ -129,10 +205,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </span>
 
               <span className="kv-label">Repo</span>
-              <span
-                className="kv-val kv-mono"
-                title={selectedTask.workdir || undefined}
-              >
+              <span className="kv-val kv-mono" title={selectedTask.workdir || undefined}>
                 {selectedTask.repoName || selectedTask.workdir || "—"}
               </span>
 
@@ -175,20 +248,42 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <div className="sec-title" style={{ marginBottom: 4 }}>
                   Touched Files
                 </div>
-                <div className="mono-box" style={{ maxHeight: 84 }}>
+                <div className="mono-box" style={{ maxHeight: 78 }}>
                   {selectedTask.touchedFiles.join("\n")}
                 </div>
               </div>
             )}
 
-            {selectedTask.recentLogs.length > 0 && (
-              <div>
-                <div className="sec-title" style={{ marginBottom: 4 }}>
-                  Log Tail
+            {/* Chat-style Log Transcript + Raw Toggle */}
+            <div>
+              <div className="sec-header" style={{ marginBottom: 6 }}>
+                <span className="sec-title">Execution Transcript</span>
+                <div className="seg-toggle">
+                  <button
+                    type="button"
+                    className={`seg-btn ${logMode === "chat" ? "active" : ""}`}
+                    onClick={() => setLogMode("chat")}
+                  >
+                    Chat
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn ${logMode === "raw" ? "active" : ""}`}
+                    onClick={() => setLogMode("raw")}
+                  >
+                    Raw
+                  </button>
                 </div>
-                <div className="mono-box">{selectedTask.recentLogs.join("\n")}</div>
               </div>
-            )}
+
+              {logMode === "chat" ? (
+                <ChatLogView turns={selectedTask.chatTurns} agentColor={taskAgentColor} />
+              ) : selectedTask.recentLogs.length > 0 ? (
+                <div className="mono-box">{selectedTask.recentLogs.join("\n")}</div>
+              ) : (
+                <div className="chat-empty">No raw log lines captured.</div>
+              )}
+            </div>
           </section>
         ) : (
           <section className="drawer-section">
@@ -199,15 +294,58 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </section>
         )}
 
-        {/* Section 3: EMPLOYEE DETAILS */}
+        {/* Section 3: EMPLOYEE QUOTA & DETAILS */}
         {selectedAgent && (
           <>
             <hr className="drawer-rule" />
             <section className="drawer-section">
               <div className="sec-header">
                 <span className="sec-title">EMPLOYEE · {selectedAgent.name}</span>
-                <span className="sec-meta">{selectedAgent.version || "—"}</span>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <button
+                    type="button"
+                    className={`watch-btn ${watchingCurrentAgent ? "watching" : ""}`}
+                    onClick={() => onToggleWatchAgent(selectedAgent.id)}
+                    title="Notify whenever any task for this agent finishes"
+                  >
+                    {watchingCurrentAgent ? <BellRing size={11} /> : <Bell size={11} />}
+                    {watchingCurrentAgent ? "Watching" : "Watch"}
+                  </button>
+                </div>
               </div>
+
+              {selectedAgent.quota && (
+                <div className="quota-panel">
+                  <div className="sec-header" style={{ marginBottom: 4 }}>
+                    <span className="sec-title">Quota &amp; Usage</span>
+                    <span className="sec-meta">{selectedAgent.quota.summary}</span>
+                  </div>
+                  {selectedAgent.quota.windows.map((win, idx) => (
+                    <div key={`${win.label}-${idx}`} className="quota-window-row">
+                      <div className="quota-window-head">
+                        <span>{win.label}</span>
+                        <span className="kv-mono" style={{ color: "var(--text-muted)" }}>
+                          {win.remainingPct !== null
+                            ? `${win.remainingPct}% left${win.resetsAt ? ` · ${formatResetTime(win.resetsAt)}` : ""}`
+                            : win.detail || "N/A"}
+                        </span>
+                      </div>
+                      {win.remainingPct !== null && (
+                        <div className="quota-bar-track">
+                          <div
+                            className="quota-bar-fill"
+                            style={{
+                              width: `${Math.max(3, win.remainingPct)}%`,
+                              background: quotaBarColor(win.remainingPct),
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div className="kv-grid">
                 <span className="kv-label">Auth</span>
                 <span className="kv-val">
@@ -217,6 +355,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       ? "Not logged in"
                       : "CLI default"}
                 </span>
+
+                <span className="kv-label">Version</span>
+                <span className="kv-val kv-mono">{selectedAgent.version || "—"}</span>
 
                 <span className="kv-label">Lanes</span>
                 <span className="kv-val kv-mono">

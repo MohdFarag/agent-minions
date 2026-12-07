@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import type { TaskActivity, TaskStatus } from "../shared/types.js";
+import type { ChatTurn, TaskActivity, TaskStatus, TokenUsage } from "../shared/types.js";
 
 export interface ParsedRelayArtifact {
   artifactDir: string;
@@ -23,9 +23,14 @@ export interface ParsedRelayArtifact {
   finalMessage: string | null;
   errorMessage: string | null;
   recentLogs: string[];
+  chatTurns: ChatTurn[];
+  tokenUsage: TokenUsage | null;
 }
 
 const KNOWN_ORCHESTRATORS = new Set(["kiro", "claude", "codex", "agy", "opencode", "copilot"]);
+
+const AGY_GLOG_NOISE_RE =
+  /^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+(resolver\.go|server\.go|cache\.go|store_client\.go|manager\.go|auth_store\.go|defaults\.go|model_configs\.go|errorreport\.go|workflow_python\.go|work_efficiently_override\.go|main\.go):/;
 
 function safeReadText(filePath: string, maxBytes = 64 * 1024): string | null {
   try {
@@ -59,6 +64,22 @@ export function inferActivityFromText(text: string): TaskActivity {
     return "reading";
   }
   return "thinking";
+}
+
+function formatToolTarget(input: unknown): string {
+  if (!input || typeof input !== "object") return "";
+  const rec = input as Record<string, unknown>;
+  const target =
+    rec.file_path ??
+    rec.path ??
+    rec.command ??
+    rec.pattern ??
+    rec.query ??
+    rec.url ??
+    null;
+  if (typeof target !== "string" || !target.trim()) return "";
+  const clean = target.trim().split(/\r?\n/)[0];
+  return clean.length > 90 ? `${clean.slice(0, 87)}...` : clean;
 }
 
 export function parseEventsJsonlTail(content: string | null): {
@@ -117,6 +138,186 @@ export function parseEventsJsonlTail(content: string | null): {
     logs: formatted.slice(-25),
     activity: inferActivityFromText(combined),
   };
+}
+
+export function parseChatTurns(params: {
+  briefFull?: string | null;
+  eventsRaw?: string | null;
+  finalMessage?: string | null;
+  errorMessage?: string | null;
+  agentId?: string | null;
+  parentAgentId?: string | null;
+  status?: TaskStatus;
+}): ChatTurn[] {
+  const turns: ChatTurn[] = [];
+  let seq = 0;
+  const nextId = () => `turn-${++seq}`;
+
+  if (params.briefFull) {
+    const cleanedBrief = params.briefFull
+      .replace(/^\s*<\/?[a-zA-Z0-9_-]+>\s*$/gm, "")
+      .trim();
+    if (cleanedBrief) {
+      turns.push({
+        id: nextId(),
+        role: "prompt",
+        title: params.parentAgentId
+          ? `${params.parentAgentId} → ${params.agentId || "worker"}`
+          : "Delegation Brief",
+        content: cleanedBrief.length > 1200 ? `${cleanedBrief.slice(0, 1197)}...` : cleanedBrief,
+      });
+    }
+  }
+
+  if (params.eventsRaw) {
+    const lines = params.eventsRaw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(-120);
+
+    for (const line of lines) {
+      if (line.startsWith("{")) {
+        try {
+          const obj = JSON.parse(line) as Record<string, unknown>;
+          const type = typeof obj.type === "string" ? obj.type : "";
+          const subtype = typeof obj.subtype === "string" ? obj.subtype : "";
+
+          // Skip noisy hook startup/response chatter
+          if (type === "system" && (subtype === "hook_started" || subtype === "hook_response")) {
+            continue;
+          }
+
+          if (type === "assistant" && obj.message && typeof obj.message === "object") {
+            const msg = obj.message as {
+              content?: Array<{ type?: string; name?: string; text?: string; input?: unknown }>;
+            };
+            if (Array.isArray(msg.content)) {
+              for (const part of msg.content) {
+                if (part.type === "tool_use" && part.name) {
+                  const target = formatToolTarget(part.input);
+                  turns.push({
+                    id: nextId(),
+                    role: "tool",
+                    toolName: part.name,
+                    content: target || part.name,
+                  });
+                } else if (part.type === "text" && part.text && part.text.trim()) {
+                  const txt = part.text.trim();
+                  turns.push({
+                    id: nextId(),
+                    role: "assistant",
+                    content: txt.length > 900 ? `${txt.slice(0, 897)}...` : txt,
+                  });
+                }
+              }
+            }
+            continue;
+          }
+
+          if (typeof obj.tool === "string") {
+            const target = formatToolTarget(obj.input ?? obj.args);
+            turns.push({
+              id: nextId(),
+              role: "tool",
+              toolName: obj.tool,
+              content: target || obj.tool,
+            });
+            continue;
+          }
+
+          if (typeof obj.text === "string" && obj.text.trim()) {
+            turns.push({
+              id: nextId(),
+              role: "assistant",
+              content: obj.text.trim().slice(0, 900),
+            });
+            continue;
+          }
+
+          if (typeof obj.error === "string" && obj.error.trim()) {
+            turns.push({
+              id: nextId(),
+              role: "error",
+              content: obj.error.trim(),
+            });
+            continue;
+          }
+
+          continue;
+        } catch {
+          // Fall through to plain line handling
+        }
+      }
+
+      // Filter Go glog startup boilerplate from agy.log
+      if (AGY_GLOG_NOISE_RE.test(line)) {
+        continue;
+      }
+
+      if (/^\[tool\]/i.test(line)) {
+        const rest = line.replace(/^\[tool\]\s*/i, "").trim();
+        const [toolName, ...parts] = rest.split(/\s+/);
+        turns.push({
+          id: nextId(),
+          role: "tool",
+          toolName: toolName || "tool",
+          content: parts.join(" ") || toolName || rest,
+        });
+      } else if (/^\[(error|stderr|watchdog)\]/i.test(line)) {
+        turns.push({
+          id: nextId(),
+          role: "error",
+          content: line.replace(/^\[(error|stderr|watchdog)\]\s*/i, "").trim(),
+        });
+      } else if (line.length > 0 && !/^ERROR: logging before google\.Init/i.test(line)) {
+        turns.push({
+          id: nextId(),
+          role: "assistant",
+          content: line.slice(0, 320),
+        });
+      }
+    }
+  }
+
+  if (params.finalMessage && params.finalMessage.trim()) {
+    const finalLines = params.finalMessage
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const lastAssistant = [...turns].reverse().find((t) => t.role === "assistant");
+    const joined = finalLines.join("\n");
+    if (!lastAssistant || lastAssistant.content !== joined) {
+      for (const fl of finalLines.slice(-6)) {
+        if (lastAssistant && lastAssistant.content === fl) continue;
+        turns.push({
+          id: nextId(),
+          role: "assistant",
+          content: fl.length > 900 ? `${fl.slice(0, 897)}...` : fl,
+        });
+      }
+    }
+  }
+
+  if (params.errorMessage && params.errorMessage.trim()) {
+    const errText = params.errorMessage.trim();
+    const lastErr = [...turns].reverse().find((t) => t.role === "error");
+    if (!lastErr || lastErr.content !== errText) {
+      turns.push({
+        id: nextId(),
+        role: "error",
+        content: errText,
+      });
+    }
+  }
+
+  // Keep prompt turn + latest 39 turns if over 40
+  if (turns.length > 40) {
+    const hasPrompt = turns[0]?.role === "prompt";
+    return hasPrompt ? [turns[0], ...turns.slice(-39)] : turns.slice(-40);
+  }
+  return turns;
 }
 
 function cleanPorcelainPath(entry: string): string {
@@ -187,6 +388,38 @@ function inferParentHint(workdir: string | null, agentId: string | null): string
     return base;
   }
   return null;
+}
+
+function parseTokenUsage(result: Record<string, unknown>): TokenUsage | null {
+  const usage = result.usage as Record<string, unknown> | undefined;
+  const cost =
+    typeof result.total_cost_usd === "number"
+      ? result.total_cost_usd
+      : typeof result.cost === "number"
+        ? result.cost
+        : null;
+
+  if (!usage || typeof usage !== "object") {
+    if (cost !== null) {
+      return { inputTokens: 0, outputTokens: 0, costUsd: cost };
+    }
+    return null;
+  }
+
+  const inputTokens = Number(usage.input_tokens ?? usage.inputTokens ?? 0) || 0;
+  const outputTokens = Number(usage.output_tokens ?? usage.outputTokens ?? 0) || 0;
+  const cacheReadTokens =
+    Number(usage.cache_read_input_tokens ?? usage.cacheReadTokens ?? 0) || 0;
+
+  if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cost === null) {
+    return null;
+  }
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens: cacheReadTokens || undefined,
+    costUsd: cost,
+  };
 }
 
 export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | null {
@@ -277,10 +510,12 @@ export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | nu
             `Exited with status ${String(result.status)}${typeof result.exitCode === "number" ? ` (exit ${result.exitCode})` : ""}`
           : null;
 
-    const finalMessage =
+    const finalMessageRaw =
       typeof result.finalMessage === "string" && result.finalMessage.trim()
         ? result.finalMessage.trim()
         : safeReadText(join(canonicalDir, "final.txt"), 16 * 1024);
+    const finalMessage = finalMessageRaw ? finalMessageRaw.slice(0, 8000) : null;
+    const briefFull = briefRaw ? briefRaw.slice(0, 12000) : null;
 
     return {
       artifactDir: canonicalDir,
@@ -298,15 +533,25 @@ export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | nu
       status,
       activity: status === "running" ? parsedTail.activity : "idle",
       briefSummary: summarizeBrief(briefRaw),
-      briefFull: briefRaw ? briefRaw.slice(0, 12000) : null,
+      briefFull,
       startedAt,
       finishedAt,
       durationMs,
       exitCode: typeof result.exitCode === "number" ? result.exitCode : null,
       touchedFiles,
-      finalMessage: finalMessage ? finalMessage.slice(0, 8000) : null,
+      finalMessage,
       errorMessage,
       recentLogs: parsedTail.logs.length > 0 ? parsedTail.logs : stderrLines,
+      chatTurns: parseChatTurns({
+        briefFull,
+        eventsRaw,
+        finalMessage,
+        errorMessage,
+        agentId,
+        parentAgentId: parentHint,
+        status,
+      }),
+      tokenUsage: parseTokenUsage(result),
     };
   }
 
@@ -315,6 +560,8 @@ export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | nu
   if (!inferredAgent && existsSync(join(canonicalDir, "agy.log"))) {
     inferredAgent = "agy";
   }
+
+  const briefFull = briefRaw ? briefRaw.slice(0, 12000) : null;
 
   return {
     artifactDir: canonicalDir,
@@ -327,7 +574,7 @@ export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | nu
     status: "running",
     activity: parsedTail.activity,
     briefSummary: summarizeBrief(briefRaw),
-    briefFull: briefRaw ? briefRaw.slice(0, 12000) : null,
+    briefFull,
     startedAt: dirStat.birthtime.toISOString(),
     finishedAt: null,
     durationMs: null,
@@ -336,6 +583,13 @@ export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | nu
     finalMessage: null,
     errorMessage: null,
     recentLogs: parsedTail.logs.length > 0 ? parsedTail.logs : stderrLines,
+    chatTurns: parseChatTurns({
+      briefFull,
+      eventsRaw,
+      agentId: inferredAgent,
+      status: "running",
+    }),
+    tokenUsage: null,
   };
 }
 

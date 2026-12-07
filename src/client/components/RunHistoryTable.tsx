@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from "react";
+import { Bell, BellRing } from "lucide-react";
 import type { AgentInfo, DelegationTask, TaskStatus } from "../../shared/types";
 
 interface RunHistoryTableProps {
@@ -6,6 +7,8 @@ interface RunHistoryTableProps {
   agents: AgentInfo[];
   selectedTaskId: string | null;
   onSelectTask: (taskId: string) => void;
+  isWatchingTask: (taskId: string) => boolean;
+  onToggleWatchTask: (taskId: string) => void;
 }
 
 function formatDuration(ms: number | null, startedAt: string, status: TaskStatus): string {
@@ -31,6 +34,8 @@ export const RunHistoryTable: React.FC<RunHistoryTableProps> = ({
   agents,
   selectedTaskId,
   onSelectTask,
+  isWatchingTask,
+  onToggleWatchTask,
 }) => {
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
@@ -108,53 +113,69 @@ export const RunHistoryTable: React.FC<RunHistoryTableProps> = ({
               <th>Model</th>
               <th>Duration</th>
               <th>Files</th>
+              <th style={{ width: 42 }}>Alert</th>
             </tr>
           </thead>
           <tbody>
-            {filtered.map((task) => (
-              <tr
-                key={task.id}
-                className={selectedTaskId === task.id ? "selected-row" : undefined}
-                onClick={() => onSelectTask(task.id)}
-              >
-                <td>
-                  <span className={statusBadgeClass(task.status)}>{task.status}</span>
-                </td>
-                <td style={{ fontFamily: "var(--mono)", fontSize: 11, whiteSpace: "nowrap" }}>
-                  {task.parentAgentId ? `${task.parentAgentId} → ${task.agentId}` : task.agentId}
-                </td>
-                <td>
-                  {task.lane ? (
-                    <span className="badge badge-muted">{task.lane}</span>
-                  ) : (
-                    <span style={{ color: "var(--text-dim)" }}>—</span>
-                  )}
-                </td>
-                <td style={{ fontFamily: "var(--mono)", fontSize: 11 }}>
-                  {task.repoName || <span style={{ color: "var(--text-dim)" }}>—</span>}
-                </td>
-                <td style={{ maxWidth: 320 }}>
-                  <div>{task.briefSummary}</div>
-                  {task.errorMessage && (
-                    <div style={{ color: "#f3a39e", fontSize: 11, marginTop: 3 }}>
-                      {task.errorMessage.slice(0, 120)}
-                    </div>
-                  )}
-                </td>
-                <td style={{ fontFamily: "var(--mono)", fontSize: 11, color: "var(--text-muted)" }}>
-                  {task.model || "default"}
-                </td>
-                <td style={{ fontFamily: "var(--mono)", fontSize: 11, whiteSpace: "nowrap" }}>
-                  {formatDuration(task.durationMs, task.startedAt, task.status)}
-                </td>
-                <td style={{ fontFamily: "var(--mono)", fontSize: 11 }}>
-                  {task.touchedFiles.length > 0 ? task.touchedFiles.length : "—"}
-                </td>
-              </tr>
-            ))}
+            {filtered.map((task) => {
+              const watching = isWatchingTask(task.id);
+              return (
+                <tr
+                  key={task.id}
+                  className={selectedTaskId === task.id ? "selected-row" : undefined}
+                  onClick={() => onSelectTask(task.id)}
+                >
+                  <td>
+                    <span className={statusBadgeClass(task.status)}>{task.status}</span>
+                  </td>
+                  <td style={{ fontFamily: "var(--mono)", fontSize: 11, whiteSpace: "nowrap" }}>
+                    {task.parentAgentId ? `${task.parentAgentId} → ${task.agentId}` : task.agentId}
+                  </td>
+                  <td>
+                    {task.lane ? (
+                      <span className="badge badge-muted">{task.lane}</span>
+                    ) : (
+                      <span style={{ color: "var(--text-dim)" }}>—</span>
+                    )}
+                  </td>
+                  <td style={{ fontFamily: "var(--mono)", fontSize: 11 }}>
+                    {task.repoName || <span style={{ color: "var(--text-dim)" }}>—</span>}
+                  </td>
+                  <td style={{ maxWidth: 300 }}>
+                    <div>{task.briefSummary}</div>
+                    {task.errorMessage && (
+                      <div style={{ color: "#f3a39e", fontSize: 11, marginTop: 3 }}>
+                        {task.errorMessage.slice(0, 120)}
+                      </div>
+                    )}
+                  </td>
+                  <td style={{ fontFamily: "var(--mono)", fontSize: 11, color: "var(--text-muted)" }}>
+                    {task.model || "default"}
+                  </td>
+                  <td style={{ fontFamily: "var(--mono)", fontSize: 11, whiteSpace: "nowrap" }}>
+                    {formatDuration(task.durationMs, task.startedAt, task.status)}
+                  </td>
+                  <td style={{ fontFamily: "var(--mono)", fontSize: 11 }}>
+                    {task.touchedFiles.length > 0 ? task.touchedFiles.length : "—"}
+                  </td>
+                  <td onClick={(e) => e.stopPropagation()}>
+                    {task.status === "running" && (
+                      <button
+                        type="button"
+                        className={`watch-btn ${watching ? "watching" : ""}`}
+                        onClick={() => onToggleWatchTask(task.id)}
+                        title={watching ? "Watching end of run" : "Notify when finished"}
+                      >
+                        {watching ? <BellRing size={12} /> : <Bell size={12} />}
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
             {filtered.length === 0 && (
               <tr>
-                <td colSpan={8} style={{ textAlign: "center", padding: 28, color: "var(--text-muted)" }}>
+                <td colSpan={9} style={{ textAlign: "center", padding: 28, color: "var(--text-muted)" }}>
                   No matching tasks found.
                 </td>
               </tr>

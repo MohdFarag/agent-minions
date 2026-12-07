@@ -110,7 +110,15 @@ describe("artifactWatcher", () => {
     mkdirSync(reviewDir, { recursive: true });
 
     writeFileSync(join(sliceDir, "brief.txt"), "Implement slice 1f-a and run verification gates", "utf8");
-    writeFileSync(join(sliceDir, "agy.log"), "[streamGenerateContent] Edit flows.service.ts\n", "utf8");
+    writeFileSync(
+      join(sliceDir, "agy.log"),
+      [
+        "I1207 10:28:47.080353       1 resolver.go:85] Model ID resolved",
+        "I1207 10:28:47.081329      23 server.go:2994] Starting language server",
+        "[tool] Edit apps/api/src/flows/flows.service.ts",
+      ].join("\n") + "\n",
+      "utf8",
+    );
     writeFileSync(
       join(sliceDir, "result.json"),
       JSON.stringify({
@@ -123,6 +131,7 @@ describe("artifactWatcher", () => {
         finishedAt: "2026-12-07T08:58:56.223Z",
         status: "failed",
         exitCode: 3,
+        finalMessage: "Caught scope-guard.spec.ts failure.",
         touchedFiles: [" M apps/api/src/flows/flows.service.ts", "?? apps/api/src/packs/new.ts"],
       }),
       "utf8",
@@ -141,6 +150,8 @@ describe("artifactWatcher", () => {
         finishedAt: "2026-12-07T07:05:00.000Z",
         status: "completed",
         exitCode: 0,
+        total_cost_usd: 0.72,
+        usage: { input_tokens: 8000, output_tokens: 2000 },
       }),
       "utf8",
     );
@@ -158,11 +169,22 @@ describe("artifactWatcher", () => {
       "apps/api/src/flows/flows.service.ts",
       "apps/api/src/packs/new.ts",
     ]);
+    // Verify Go glog boilerplate is filtered and prompt/tool/assistant/error turns are built
+    expect(agyTask?.chatTurns.some((t) => t.role === "prompt")).toBe(true);
+    expect(agyTask?.chatTurns.some((t) => t.role === "tool" && t.toolName === "Edit")).toBe(true);
+    expect(agyTask?.chatTurns.some((t) => t.role === "error")).toBe(true);
+    expect(agyTask?.chatTurns.some((t) => t.content.includes("resolver.go"))).toBe(false);
 
     const claudeTask = parsed.find((p) => p.artifactDir === realpathSync(reviewDir));
     expect(claudeTask?.agentId).toBe("claude");
     expect(claudeTask?.parentHint).toBe("kiro");
     expect(claudeTask?.status).toBe("completed");
+    expect(claudeTask?.tokenUsage).toEqual({
+      inputTokens: 8000,
+      outputTokens: 2000,
+      cacheReadTokens: undefined,
+      costUsd: 0.72,
+    });
   });
 
   it("infers activity from JSONL stream tail", () => {

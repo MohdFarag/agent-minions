@@ -1,4 +1,5 @@
 import type { DelegationTask, TaskActivity, TaskStatus } from "../shared/types.js";
+import { parseChatTurns } from "./artifactWatcher.js";
 import type { MonitorStore } from "./store.js";
 
 interface ScenarioSpec {
@@ -181,6 +182,7 @@ export class DemoSimulator {
 
   private spawnScenario(spec: ScenarioSpec): void {
     const id = `demo:${spec.agentId}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
+    const initialLogs = [spec.logs[0] || `[init] Starting ${spec.lane}`];
     const task: DelegationTask = {
       id,
       source: "demo",
@@ -202,7 +204,15 @@ export class DemoSimulator {
       touchedFiles: [],
       finalMessage: null,
       errorMessage: null,
-      recentLogs: [spec.logs[0] || `[init] Starting ${spec.lane}`],
+      recentLogs: initialLogs,
+      chatTurns: parseChatTurns({
+        briefFull: spec.briefFull,
+        eventsRaw: initialLogs.join("\n"),
+        agentId: spec.agentId,
+        parentAgentId: spec.parentAgentId,
+        status: "running",
+      }),
+      tokenUsage: null,
       pid: null,
       artifactDir: null,
     };
@@ -244,6 +254,15 @@ export class DemoSimulator {
           finalMessage: meta.spec.finalMessage,
           errorMessage: meta.spec.errorMessage,
           recentLogs: meta.spec.logs,
+          chatTurns: parseChatTurns({
+            briefFull: task.briefFull,
+            eventsRaw: meta.spec.logs.join("\n"),
+            finalMessage: meta.spec.finalMessage,
+            errorMessage: meta.spec.errorMessage,
+            agentId: task.agentId,
+            parentAgentId: task.parentAgentId,
+            status: meta.spec.outcome,
+          }),
         };
         this.activeMeta.delete(id);
         this.store.upsertDemoTask(finished, {
@@ -255,19 +274,26 @@ export class DemoSimulator {
       } else {
         const nextLog = meta.spec.logs[meta.logIdx % meta.spec.logs.length];
         meta.logIdx += 1;
+        const recentLogs = nextLog
+          ? [...task.recentLogs.slice(-15), nextLog]
+          : task.recentLogs;
         const updated: DelegationTask = {
           ...task,
           activity: ACTIVITIES[this.tickCount % ACTIVITIES.length],
           durationMs: elapsed,
-          recentLogs: nextLog
-            ? [...task.recentLogs.slice(-15), nextLog]
-            : task.recentLogs,
+          recentLogs,
+          chatTurns: parseChatTurns({
+            briefFull: task.briefFull,
+            eventsRaw: recentLogs.join("\n"),
+            agentId: task.agentId,
+            parentAgentId: task.parentAgentId,
+            status: "running",
+          }),
         };
         this.store.upsertDemoTask(updated);
       }
     }
 
-    // Keep 1-2 active demo tasks flowing
     if (this.activeMeta.size < 2 && this.tickCount % 2 === 0) {
       this.spawnScenario(SCENARIOS[this.scenarioIndex % SCENARIOS.length]);
       this.scenarioIndex += 1;

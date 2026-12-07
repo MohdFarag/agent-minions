@@ -1,18 +1,40 @@
 import React, { useMemo, useState } from "react";
-import { AlertTriangle, Play, RefreshCw, Sparkles } from "lucide-react";
+import { AlertTriangle, Bell, BellOff, Play, RefreshCw, Sparkles, X } from "lucide-react";
 import { DelegationGraph } from "./components/DelegationGraph";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { RunHistoryTable } from "./components/RunHistoryTable";
 import { useMonitorSocket } from "./hooks/useMonitorSocket";
+import { useNotifications, type NotificationMode } from "./hooks/useNotifications";
 import { OfficeCanvas } from "./office/OfficeCanvas";
 
 type ViewTab = "office" | "graph" | "history";
 
 export const App: React.FC = () => {
-  const { snapshot, connected, toggleDemo, triggerDemo, refreshFleet } = useMonitorSocket();
+  const {
+    settings: notifySettings,
+    toasts,
+    permission,
+    handleAlert,
+    dismissToast,
+    toggleWatchTask,
+    toggleWatchAgent,
+    isWatchingTask,
+    isWatchingAgent,
+    setEnabled,
+    setSound,
+    setMode,
+    requestBrowserPermission,
+    triggerTestNotification,
+  } = useNotifications();
+
+  const { snapshot, connected, toggleDemo, triggerDemo, refreshFleet } = useMonitorSocket({
+    onNotification: handleAlert,
+  });
+
   const [tab, setTab] = useState<ViewTab>("office");
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>("agy");
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [notifyMenuOpen, setNotifyMenuOpen] = useState(false);
 
   const selectedAgent = useMemo(() => {
     if (!snapshot || snapshot.agents.length === 0) return null;
@@ -64,6 +86,8 @@ export const App: React.FC = () => {
     );
   }
 
+  const watchedCount = notifySettings.watchedTaskIds.length + notifySettings.watchedAgents.length;
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -105,9 +129,7 @@ export const App: React.FC = () => {
 
         <div className="topbar-right">
           <div className="inline-ledger">
-            <span>
-              {snapshot.summary.readyAgents} ready
-            </span>
+            <span>{snapshot.summary.readyAgents} ready</span>
             {" · "}
             <span className={snapshot.summary.activeTasks > 0 ? "run-count" : ""}>
               {snapshot.summary.activeTasks} active
@@ -118,7 +140,83 @@ export const App: React.FC = () => {
             </span>
           </div>
 
-          <div className="toolbar-actions">
+          <div className="toolbar-actions" style={{ position: "relative" }}>
+            <button
+              type="button"
+              className={`btn ${notifySettings.enabled ? "btn-amber" : ""}`}
+              onClick={() => setNotifyMenuOpen((o) => !o)}
+              title="Configure end-of-process alerts"
+            >
+              {notifySettings.enabled ? <Bell size={12} /> : <BellOff size={12} />}
+              Alerts{watchedCount > 0 ? ` (${watchedCount})` : ""}
+            </button>
+
+            {notifyMenuOpen && (
+              <div className="notify-popover">
+                <div className="sec-header" style={{ marginBottom: 8 }}>
+                  <span className="sec-title">End-of-Process Alerts</span>
+                  <button
+                    type="button"
+                    className="chat-expand-btn"
+                    onClick={() => setNotifyMenuOpen(false)}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+
+                <label className="notify-row">
+                  <span>Enable alerts</span>
+                  <input
+                    type="checkbox"
+                    checked={notifySettings.enabled}
+                    onChange={(e) => setEnabled(e.target.checked)}
+                  />
+                </label>
+
+                <label className="notify-row">
+                  <span>Audio chime</span>
+                  <input
+                    type="checkbox"
+                    checked={notifySettings.sound}
+                    onChange={(e) => setSound(e.target.checked)}
+                  />
+                </label>
+
+                <div className="notify-row">
+                  <span>Trigger rule</span>
+                  <select
+                    className="select-input"
+                    style={{ padding: "3px 6px", fontSize: 11 }}
+                    value={notifySettings.mode}
+                    onChange={(e) => setMode(e.target.value as NotificationMode)}
+                  >
+                    <option value="watched">Watched tasks only</option>
+                    <option value="failures">Failures + watched</option>
+                    <option value="all">All finished runs</option>
+                  </select>
+                </div>
+
+                <div className="notify-actions">
+                  {permission !== "granted" && typeof Notification !== "undefined" && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void requestBrowserPermission()}
+                    >
+                      Enable OS Popup
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-amber"
+                    onClick={() => void triggerTestNotification()}
+                  >
+                    Test Alert
+                  </button>
+                </div>
+              </div>
+            )}
+
             <button
               type="button"
               className={`btn ${snapshot.demoMode ? "btn-demo-on" : ""}`}
@@ -155,7 +253,7 @@ export const App: React.FC = () => {
               type="button"
               className="btn"
               onClick={() => void refreshFleet()}
-              title="Re-probe installed AI CLIs and fleet lanes"
+              title="Re-probe installed AI CLIs, quotas, and fleet lanes"
             >
               <RefreshCw size={12} />
               Refresh
@@ -193,6 +291,8 @@ export const App: React.FC = () => {
               agents={snapshot.agents}
               selectedTaskId={selectedTask?.id ?? null}
               onSelectTask={handleSelectTask}
+              isWatchingTask={isWatchingTask}
+              onToggleWatchTask={toggleWatchTask}
             />
           )}
         </main>
@@ -205,8 +305,48 @@ export const App: React.FC = () => {
           events={snapshot.events}
           onSelectAgent={handleSelectAgent}
           onSelectTask={handleSelectTask}
+          isWatchingTask={isWatchingTask}
+          onToggleWatchTask={toggleWatchTask}
+          isWatchingAgent={isWatchingAgent}
+          onToggleWatchAgent={toggleWatchAgent}
         />
       </div>
+
+      {/* Floating End-of-Process Notification Toasts */}
+      {toasts.length > 0 && (
+        <div className="toast-stack">
+          {toasts.map((toast) => {
+            const isErr = toast.status !== "completed";
+            return (
+              <div
+                key={toast.id}
+                className={`toast-card ${isErr ? "err" : "ok"}`}
+                onClick={() => {
+                  if (toast.taskId !== "test-notification") {
+                    handleSelectTask(toast.taskId);
+                  }
+                  dismissToast(toast.id);
+                }}
+              >
+                <div className="toast-head">
+                  <span className="toast-title">{toast.title}</span>
+                  <button
+                    type="button"
+                    className="chat-expand-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      dismissToast(toast.id);
+                    }}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+                <div className="toast-body">{toast.body}</div>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };
