@@ -6,6 +6,7 @@ import { ChatLogView } from "./ChatLogView";
 interface InspectorPanelProps {
   agents: AgentInfo[];
   lanes: FleetLane[];
+  employeeOfTheDayId: string | null;
   selectedAgent: AgentInfo | null;
   selectedTask: DelegationTask | null;
   events: MonitorEvent[];
@@ -86,6 +87,7 @@ function formatDuration(ms: number | null, startedAt: string, status: Delegation
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   agents,
   lanes,
+  employeeOfTheDayId,
   selectedAgent,
   selectedTask,
   events,
@@ -125,7 +127,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   type="button"
                   className={`roster-tile ${selectedAgent?.id === agent.id ? "selected" : ""}`}
                   onClick={() => onSelectAgent(agent.id)}
-                  title={agent.quota?.summary || agent.statusText}
+                  title={`${agent.progression ? `Lv.${agent.progression.level} ${agent.progression.title} · ` : ""}${agent.quota?.summary || agent.statusText}`}
                 >
                   <div className="roster-tile-top">
                     <span style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
@@ -302,6 +304,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               <div className="sec-header">
                 <span className="sec-title">EMPLOYEE · {selectedAgent.name}</span>
                 <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  {selectedAgent.id === employeeOfTheDayId && (
+                    <span className="mvp-pill">★ MVP</span>
+                  )}
                   <button
                     type="button"
                     className={`watch-btn ${watchingCurrentAgent ? "watching" : ""}`}
@@ -313,6 +318,41 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   </button>
                 </div>
               </div>
+
+              {selectedAgent.progression && (
+                <div className="xp-panel">
+                  <div className="sec-header">
+                    <span style={{ fontWeight: 700, fontSize: 11.5, color: "var(--text)" }}>
+                      Lv.{selectedAgent.progression.level} {selectedAgent.progression.title}
+                    </span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      {selectedAgent.progression.streak >= 2 && (
+                        <span className="streak-pill">🔥 {selectedAgent.progression.streak}</span>
+                      )}
+                      <span className="sec-meta">
+                        Desk {selectedAgent.progression.deskTier}/4 ·{" "}
+                        {selectedAgent.progression.xpInLevel}/
+                        {selectedAgent.progression.xpForNextLevel} XP
+                      </span>
+                    </div>
+                  </div>
+                  <div className="xp-bar-track">
+                    <div
+                      className="xp-bar-fill"
+                      style={{
+                        width: `${Math.max(
+                          4,
+                          Math.round(
+                            (selectedAgent.progression.xpInLevel /
+                              Math.max(1, selectedAgent.progression.xpForNextLevel)) *
+                              100,
+                          ),
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
 
               {selectedAgent.quota && (
                 <div className="quota-panel">

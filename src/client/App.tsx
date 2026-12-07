@@ -269,6 +269,7 @@ export const App: React.FC = () => {
               agents={snapshot.agents}
               edges={snapshot.edges}
               tasks={snapshot.tasks}
+              employeeOfTheDayId={snapshot.employeeOfTheDayId}
               selectedAgentId={selectedAgent?.id ?? null}
               onSelectAgent={handleSelectAgent}
             />
@@ -300,6 +301,7 @@ export const App: React.FC = () => {
         <InspectorPanel
           agents={snapshot.agents}
           lanes={snapshot.lanes}
+          employeeOfTheDayId={snapshot.employeeOfTheDayId}
           selectedAgent={selectedAgent}
           selectedTask={selectedTask}
           events={snapshot.events}

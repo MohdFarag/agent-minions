@@ -17,6 +17,7 @@ import type {
 } from "../shared/types.js";
 import { parseChatTurns, type ParsedRelayArtifact } from "./artifactWatcher.js";
 import type { DetectedRelay, ProcessScanResult } from "./processScanner.js";
+import { computeProgression, pickEmployeeOfTheDay } from "./progression.js";
 
 const MAX_HISTORY_TASKS = 150;
 const MAX_EVENTS = 120;
@@ -1017,7 +1018,12 @@ export class MonitorStore extends EventEmitter {
         };
       });
 
-    const agents = Array.from(agentsMap.values());
+    const agents = Array.from(agentsMap.values()).map((agent) => ({
+      ...agent,
+      progression: computeProgression(tasks, agent.id),
+    }));
+    const employeeOfTheDayId = pickEmployeeOfTheDay(agents);
+
     const summary = {
       totalAgents: agents.length,
       readyAgents: agents.filter((a) => a.installed).length,
@@ -1038,6 +1044,7 @@ export class MonitorStore extends EventEmitter {
       edges,
       events: this.events,
       summary,
+      employeeOfTheDayId,
     };
   }
 }

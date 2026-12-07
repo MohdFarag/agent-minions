@@ -7,6 +7,7 @@ interface OfficeCanvasProps {
   agents: AgentInfo[];
   edges: DelegationEdge[];
   tasks: DelegationTask[];
+  employeeOfTheDayId: string | null;
   selectedAgentId: string | null;
   onSelectAgent: (agentId: string) => void;
 }
@@ -15,6 +16,7 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
   agents,
   edges,
   tasks,
+  employeeOfTheDayId,
   selectedAgentId,
   onSelectAgent,
 }) => {
@@ -23,8 +25,22 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
   const controllerRef = useRef<OfficeSceneController | null>(null);
   const [hoveredAgentId, setHoveredAgentId] = useState<string | null>(null);
 
-  const latestProps = useRef({ agents, edges, tasks, selectedAgentId, hoveredAgentId });
-  latestProps.current = { agents, edges, tasks, selectedAgentId, hoveredAgentId };
+  const latestProps = useRef({
+    agents,
+    edges,
+    tasks,
+    employeeOfTheDayId,
+    selectedAgentId,
+    hoveredAgentId,
+  });
+  latestProps.current = {
+    agents,
+    edges,
+    tasks,
+    employeeOfTheDayId,
+    selectedAgentId,
+    hoveredAgentId,
+  };
 
   useEffect(() => {
     if (!controllerRef.current) {
@@ -141,7 +157,7 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
         <span className="key-item">
           <span className="led led-vermilion" /> Failed
         </span>
-        <span className="key-note">· Break Nook = Idle</span>
+        <span className="key-note">· Break Nook = Idle · Low Quota = Sweat</span>
       </div>
     </div>
   );

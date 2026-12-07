@@ -47,9 +47,22 @@ export function drawDeskUnit(
     hovered: boolean;
     lanes: string[];
     tick: number;
+    deskTier?: 1 | 2 | 3 | 4;
+    quotaPct?: number | null;
   },
 ): void {
-  const { label, color, state, activity, selected, hovered, lanes, tick } = options;
+  const {
+    label,
+    color,
+    state,
+    activity,
+    selected,
+    hovered,
+    lanes,
+    tick,
+    deskTier = 1,
+    quotaPct = null,
+  } = options;
 
   // Subtle architectural selection/hover frame
   if (selected || hovered) {
@@ -69,15 +82,18 @@ export function drawDeskUnit(
   drawStrokeRect(ctx, x - 64, y, 128, 36, "#6E4726", 2);
   drawPixelRect(ctx, x - 64, y + 32, 128, 10, "#85572F");
 
-  // Dual monitors
+  // Tier 3+ warm brass lamp light cone on desk
+  if (deskTier >= 3 && state !== "offline") {
+    drawPixelRect(ctx, x - 58, y + 4, 24, 18, "rgba(246, 226, 127, 0.16)");
+  }
+
+  // Monitor helper
   const drawMonitor = (mx: number, my: number, mw: number, mh: number) => {
     drawPixelRect(ctx, mx, my, mw, mh, "#23201C");
     let screenColor = "#2B2E33";
     if (state === "working") {
       screenColor = activity === "shell" ? "#264032" : "#22384A";
-    } else if (state === "reading") {
-      screenColor = "#4F3E1E";
-    } else if (state === "delegating") {
+    } else if (state === "reading" || state === "delegating") {
       screenColor = "#4F3E1E";
     } else if (state === "error") {
       screenColor = tick % 24 < 12 ? "#5E2321" : "#441918";
@@ -105,16 +121,61 @@ export function drawDeskUnit(
     }
   };
 
-  drawMonitor(x - 42, y - 24, 38, 24);
-  drawMonitor(x + 4, y - 24, 38, 24);
+  // Monitors scale with Desk Tier (1: single, 2-3: dual, 4: triple rig)
+  if (deskTier === 1) {
+    drawMonitor(x - 22, y - 24, 44, 24);
+  } else if (deskTier >= 4) {
+    drawMonitor(x - 48, y - 23, 30, 23);
+    drawMonitor(x - 16, y - 26, 32, 26);
+    drawMonitor(x + 18, y - 23, 30, 23);
+  } else {
+    drawMonitor(x - 42, y - 24, 38, 24);
+    drawMonitor(x + 4, y - 24, 38, 24);
+  }
 
-  // Keyboard & personal colored mug on desk
+  // Tier 2+: tiny desk succulent + yellow sticky note on left monitor
+  if (deskTier >= 2) {
+    drawPixelRect(ctx, x - 58, y + 6, 10, 8, "#B85D3B");
+    drawPixelRect(ctx, x - 57, y + 1, 8, 6, "#4A7C59");
+    drawPixelRect(ctx, x - 55, y - 1, 4, 3, "#5BA36C");
+    drawPixelRect(ctx, x - 40, y - 21, 7, 7, "#F6E27F");
+  }
+
+  // Tier 3+: warm brass lamp (left) + golden mini trophy (right)
+  if (deskTier >= 3) {
+    drawPixelRect(ctx, x - 56, y - 10, 4, 14, "#9E6A1E");
+    drawPixelRect(ctx, x - 60, y - 14, 12, 6, "#D99B38");
+    drawPixelRect(ctx, x + 36, y - 9, 6, 7, "#F6E27F");
+    drawPixelRect(ctx, x + 37, y - 2, 4, 4, "#9E6A1E");
+  }
+
+  // Keyboard
   drawPixelRect(ctx, x - 20, y + 8, 36, 6, "#2E2B26");
   drawPixelRect(ctx, x - 18, y + 9, 32, 3, "#787166");
-  drawPixelRect(ctx, x + 46, y + 8, 10, 12, color);
-  drawPixelRect(ctx, x + 47, y + 8, 8, 2, "#FBF7EE");
 
-  // Dark wooden nameplate
+  // Coffee Mug / Caffeine Stamina State
+  if (quotaPct !== null && quotaPct <= 20) {
+    // Low stamina: empty tipped mug + pulsing vermilion pip
+    drawPixelRect(ctx, x + 44, y + 13, 12, 7, "#5C5346");
+    drawPixelRect(ctx, x + 46, y + 14, 4, 5, "#23201C");
+    if (tick % 24 < 14) {
+      drawPixelRect(ctx, x + 56, y + 4, 5, 5, "#D94B43");
+    }
+  } else {
+    drawPixelRect(ctx, x + 46, y + 8, 10, 12, color);
+    drawPixelRect(ctx, x + 47, y + 8, 8, 2, "#FBF7EE");
+    if (quotaPct === null || quotaPct > 50) {
+      // Fresh coffee steam
+      const steamStep = Math.floor(tick / 14) % 5;
+      drawPixelRect(ctx, x + 49, y + 2 - steamStep, 2, 4, "rgba(251, 247, 238, 0.7)");
+      drawPixelRect(ctx, x + 53, y + 4 - ((steamStep + 2) % 5), 2, 3, "rgba(251, 247, 238, 0.5)");
+    } else {
+      // Medium stamina ochre pip
+      drawPixelRect(ctx, x + 56, y + 4, 5, 5, "#D99B38");
+    }
+  }
+
+  // Dark wooden nameplate (gold trim for Tier 4 Principal+)
   const plateBorder =
     state === "error"
       ? "#D94B43"
@@ -122,9 +183,11 @@ export function drawDeskUnit(
         ? "#D99B38"
         : state === "working" || state === "reading"
           ? "#E87A35"
-          : state === "offline"
-            ? "#4A453D"
-            : "#5C5346";
+          : deskTier >= 4
+            ? "#D99B38"
+            : state === "offline"
+              ? "#4A453D"
+              : "#5C5346";
 
   ctx.font = "700 11px 'JetBrains Mono', ui-monospace, monospace";
   const plateW = Math.max(100, ctx.measureText(label).width + 22);
@@ -156,9 +219,11 @@ export function drawMinionSprite(
     activity: TaskActivity;
     moving: boolean;
     tick: number;
+    quotaPct?: number | null;
   },
 ): void {
-  const { agentId, color, accentColor, state, activity, moving, tick } = options;
+  const { agentId, color, accentColor, state, activity, moving, tick, quotaPct = null } = options;
+  const lowStamina = quotaPct !== null && quotaPct <= 20;
 
   let bobY = 0;
   if (moving) {
@@ -168,6 +233,9 @@ export function drawMinionSprite(
   } else if (state === "idle") {
     bobY = Math.sin(tick * 0.07) > 0.4 ? -1 : 0;
   }
+  if (lowStamina && !moving) {
+    bobY += 1;
+  }
 
   const headX = Math.round(x - 10);
   const headY = Math.round(y - 24 + bobY);
@@ -175,7 +243,7 @@ export function drawMinionSprite(
   // Shadow
   drawPixelRect(ctx, x - 11, y + 10, 22, 4, "rgba(35, 32, 28, 0.25)");
 
-  // Legs (only visible when standing/walking)
+  // Legs
   const stride = moving ? (Math.floor(tick / 6) % 2 === 0 ? 2 : -2) : 0;
   drawPixelRect(ctx, x - 8, y + 4, 5, 6 + Math.max(0, stride), "#23201C");
   drawPixelRect(ctx, x + 3, y + 4, 5, 6 + Math.max(0, -stride), "#23201C");
@@ -183,10 +251,9 @@ export function drawMinionSprite(
   // Torso / outfit
   drawPixelRect(ctx, x - 12, headY + 16, 24, 18, color);
   drawStrokeRect(ctx, x - 12, headY + 16, 24, 18, "#23201C", 1);
-  // Subtle lapel/pocket accent
   drawPixelRect(ctx, x - 4, headY + 17, 8, 5, accentColor);
 
-  // Arms (animated when typing/working or delegating)
+  // Arms
   const armBounce =
     !moving && (state === "working" || activity === "typing")
       ? (Math.floor(tick / 4) % 2) * 2
@@ -209,46 +276,53 @@ export function drawMinionSprite(
   drawPixelRect(ctx, headX, headY, 20, 16, "#F3D3A8");
   drawStrokeRect(ctx, headX, headY, 20, 16, "#23201C", 1);
 
-  // Blinking eyes
+  // Eyes (half-lidded when low stamina)
   const blink = tick % 150 > 144 && state !== "error";
   if (!blink) {
     const eyeColor = state === "error" ? "#D94B43" : "#1C1B18";
-    drawPixelRect(ctx, x - 6, headY + 6, 3, 3, eyeColor);
-    drawPixelRect(ctx, x + 3, headY + 6, 3, 3, eyeColor);
+    const eyeH = lowStamina ? 2 : 3;
+    const eyeOff = lowStamina ? 7 : 6;
+    drawPixelRect(ctx, x - 6, headY + eyeOff, 3, eyeH, eyeColor);
+    drawPixelRect(ctx, x + 3, headY + eyeOff, 3, eyeH, eyeColor);
+  }
+
+  // Sweat drop when low stamina (<= 20% quota remaining)
+  if (lowStamina) {
+    const dropBob = Math.floor(tick / 10) % 3;
+    drawPixelRect(ctx, x + 11, headY + 1 + dropBob, 3, 5, "#7AB0E2");
+    drawPixelRect(ctx, x + 12, headY + dropBob, 1, 2, "#FBF7EE");
   }
 
   // Character-specific signature props
   if (agentId === "claude") {
-    // Dark round glasses
     drawStrokeRect(ctx, x - 8, headY + 5, 6, 5, "#23201C", 1);
     drawStrokeRect(ctx, x + 2, headY + 5, 6, 5, "#23201C", 1);
     drawPixelRect(ctx, x - 2, headY + 7, 4, 1, "#23201C");
   } else if (agentId === "codex") {
-    // Forest-green cap
     drawPixelRect(ctx, x - 11, headY - 5, 24, 6, "#2D5D3E");
     drawStrokeRect(ctx, x - 11, headY - 5, 24, 6, "#23201C", 1);
   } else if (agentId === "agy") {
-    // Cyan flight visor
     drawPixelRect(ctx, x - 8, headY + 5, 16, 5, "#60B8E8");
     drawStrokeRect(ctx, x - 8, headY + 5, 16, 5, "#23201C", 1);
   } else if (agentId === "opencode") {
-    // Over-ear studio headphones
     drawPixelRect(ctx, x - 13, headY + 3, 4, 10, "#23201C");
     drawPixelRect(ctx, x + 9, headY + 3, 4, 10, "#23201C");
     drawPixelRect(ctx, x - 9, headY - 2, 18, 2, "#23201C");
   } else if (agentId === "kiro") {
-    // Ochre workshop beanie
     drawPixelRect(ctx, x - 10, headY - 5, 20, 7, "#C7882A");
     drawStrokeRect(ctx, x - 10, headY - 5, 20, 7, "#23201C", 1);
     drawPixelRect(ctx, x - 11, headY, 22, 3, "#9E6A1E");
   } else if (agentId === "copilot") {
-    // Sky-blue pilot goggles
     drawPixelRect(ctx, x - 9, headY + 3, 18, 5, "#8AB4DF");
     drawStrokeRect(ctx, x - 9, headY + 3, 18, 5, "#23201C", 1);
   }
 }
 
-export function drawEnvironment(ctx: CanvasRenderingContext2D, tick: number): void {
+export function drawEnvironment(
+  ctx: CanvasRenderingContext2D,
+  tick: number,
+  mvpAgent?: { id: string; name: string; color: string } | null,
+): void {
   // Warm Honey-Oak Floor (top studio zone)
   drawPixelRect(ctx, 0, 0, SCENE_W, 600, "#D8B485");
   for (let py = 120; py < 600; py += 44) {
@@ -275,6 +349,28 @@ export function drawEnvironment(ctx: CanvasRenderingContext2D, tick: number): vo
     drawPixelRect(ctx, wx + 66 - cloudDrift * 0.6, 46 + (idx % 2) * 3, 30, 8, "#FBF7EE");
     drawPixelRect(ctx, wx + 58, 21, 3, 54, "#8C6239");
   });
+
+  // Employee of the Day Gold-Framed Portrait (x: 904, y: 16, w: 66, h: 74)
+  if (mvpAgent) {
+    drawPixelRect(ctx, 904, 16, 66, 74, "#D99B38");
+    drawStrokeRect(ctx, 904, 16, 66, 74, "#8C6239", 2);
+    drawPixelRect(ctx, 910, 22, 54, 48, "#FBF7EE");
+    // Mini portrait inside frame
+    drawPixelRect(ctx, 929, 29, 16, 13, "#F3D3A8");
+    drawStrokeRect(ctx, 929, 29, 16, 13, "#23201C", 1);
+    drawPixelRect(ctx, 933, 34, 2, 2, "#1C1B18");
+    drawPixelRect(ctx, 939, 34, 2, 2, "#1C1B18");
+    drawPixelRect(ctx, 927, 42, 20, 14, mvpAgent.color);
+    drawStrokeRect(ctx, 927, 42, 20, 14, "#23201C", 1);
+    // Tiny gold star corner + MVP plaque
+    drawPixelRect(ctx, 954, 24, 6, 6, "#F6E27F");
+    drawPixelRect(ctx, 910, 72, 54, 13, "#23201C");
+    ctx.fillStyle = "#F6E27F";
+    ctx.font = "700 8.5px 'JetBrains Mono', ui-monospace, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(`★ ${mvpAgent.id.toUpperCase()}`, 937, 78.5);
+  }
 
   // Retro Server Tower (top-right)
   drawPixelRect(ctx, 988, 18, 62, 84, "#3A3732");
@@ -313,11 +409,9 @@ export function drawEnvironment(ctx: CanvasRenderingContext2D, tick: number): vo
   drawPixelRect(ctx, 72, 658, 42, 32, "#3A3732");
   drawStrokeRect(ctx, 72, 658, 42, 32, "#23201C", 1);
   drawPixelRect(ctx, 82, 665, 22, 10, "#E87A35");
-  // Rising steam
   const steam = Math.floor(tick / 12) % 7;
   drawPixelRect(ctx, 86, 646 - steam, 5, 8, "rgba(251, 247, 238, 0.75)");
   drawPixelRect(ctx, 96, 642 - ((steam + 3) % 7), 5, 8, "rgba(251, 247, 238, 0.55)");
-  // Pastry case
   drawPixelRect(ctx, 140, 664, 52, 26, "#D8EEF5");
   drawStrokeRect(ctx, 140, 664, 52, 26, "#5C3D21", 1);
 

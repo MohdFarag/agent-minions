@@ -30,6 +30,16 @@ export interface AgentStats {
   active: number;
 }
 
+export interface AgentProgression {
+  xp: number;
+  level: number;
+  title: string;
+  deskTier: 1 | 2 | 3 | 4;
+  xpInLevel: number;
+  xpForNextLevel: number;
+  streak: number;
+}
+
 export interface QuotaWindow {
   label: string;
   remainingPct: number | null;
@@ -93,6 +103,7 @@ export interface AgentInfo {
   lastSeenAt: string | null;
   stats: AgentStats;
   quota: AgentQuota | null;
+  progression?: AgentProgression;
 }
 
 export interface DelegationTask {
@@ -174,4 +185,5 @@ export interface MonitorSnapshot {
   edges: DelegationEdge[];
   events: MonitorEvent[];
   summary: MonitorSummary;
+  employeeOfTheDayId: string | null;
 }

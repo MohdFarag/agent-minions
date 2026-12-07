@@ -18,6 +18,14 @@ interface AgentVisualActor {
   loungeY: number;
 }
 
+interface FloatingXpPopup {
+  id: string;
+  x: number;
+  y: number;
+  text: string;
+  ageMs: number;
+}
+
 const LOUNGE_SPOTS = [
   { x: 380, y: 706 },
   { x: 520, y: 700 },
@@ -32,6 +40,8 @@ const LOUNGE_SPOTS = [
 
 export class OfficeSceneController {
   private actors = new Map<string, AgentVisualActor>();
+  private lastXpByAgent = new Map<string, number>();
+  private popups: FloatingXpPopup[] = [];
   private tick = 0;
 
   public computeSlots(
@@ -90,6 +100,7 @@ export class OfficeSceneController {
       agents: AgentInfo[];
       edges: DelegationEdge[];
       tasks: DelegationTask[];
+      employeeOfTheDayId: string | null;
       selectedAgentId: string | null;
       hoveredAgentId: string | null;
       dtMs: number;
@@ -99,6 +110,7 @@ export class OfficeSceneController {
     const slots = this.computeSlots(params.agents);
     const dtSec = Math.min(0.05, params.dtMs / 1000);
 
+    // Sync actors, movement, and XP popups
     for (const agent of params.agents) {
       const slot = slots.get(agent.id)!;
       let actor = this.actors.get(agent.id);
@@ -121,6 +133,25 @@ export class OfficeSceneController {
         actor.loungeY = slot.loungeY;
       }
 
+      const xp = agent.progression?.xp ?? 0;
+      const prevXp = this.lastXpByAgent.get(agent.id);
+      if (prevXp === undefined) {
+        this.lastXpByAgent.set(agent.id, xp);
+      } else if (xp > prevXp) {
+        const delta = xp - prevXp;
+        this.lastXpByAgent.set(agent.id, xp);
+        this.popups.push({
+          id: `${agent.id}-${this.tick}-${Math.random()}`,
+          x: slot.deskX,
+          y: slot.deskY - 28,
+          text: `+${delta} XP`,
+          ageMs: 0,
+        });
+      } else if (xp < prevXp) {
+        // e.g. Demo mode turned off
+        this.lastXpByAgent.set(agent.id, xp);
+      }
+
       const goDesk = agent.state !== "idle";
       const targetX = goDesk ? actor.deskX : actor.loungeX;
       const targetY = goDesk ? actor.deskY + 28 : actor.loungeY;
@@ -139,10 +170,18 @@ export class OfficeSceneController {
       }
     }
 
-    ctx.imageSmoothingEnabled = false;
-    drawEnvironment(ctx, this.tick);
+    const mvpAgent = params.employeeOfTheDayId
+      ? params.agents.find((a) => a.id === params.employeeOfTheDayId) || null
+      : null;
 
-    // 1. Draw all wooden desks
+    ctx.imageSmoothingEnabled = false;
+    drawEnvironment(
+      ctx,
+      this.tick,
+      mvpAgent ? { id: mvpAgent.id, name: mvpAgent.name, color: mvpAgent.color } : null,
+    );
+
+    // 1. Draw all wooden desks (tiered by level + caffeine mug state)
     for (const agent of params.agents) {
       const slot = slots.get(agent.id)!;
       drawDeskUnit(ctx, slot.deskX, slot.deskY, {
@@ -154,6 +193,8 @@ export class OfficeSceneController {
         hovered: params.hoveredAgentId === agent.id,
         lanes: agent.lanes,
         tick: this.tick,
+        deskTier: agent.progression?.deskTier ?? 1,
+        quotaPct: agent.quota?.primaryRemainingPct ?? null,
       });
     }
 
@@ -182,7 +223,6 @@ export class OfficeSceneController {
       ctx.stroke();
       ctx.restore();
 
-      // Arrowhead near target desk
       const ang = Math.atan2(y2 - cy, x2 - cx);
       ctx.save();
       ctx.fillStyle = "#D99B38";
@@ -194,7 +234,6 @@ export class OfficeSceneController {
       ctx.fill();
       ctx.restore();
 
-      // Flying cream envelope along curve
       const t = (this.tick * 0.012) % 1;
       const inv = 1 - t;
       const px = inv * inv * x1 + 2 * inv * t * cx + t * t * x2;
@@ -204,7 +243,6 @@ export class OfficeSceneController {
       drawStrokeRect(ctx, px - 11, py - 7, 22, 15, "#23201C", 2);
       drawPixelRect(ctx, px - 4, py - 1, 8, 4, "#E87A35");
 
-      // Label pill at 28% along curve (clear of center desk nameplate)
       const lt = 0.28;
       const linv = 1 - lt;
       const lx = linv * linv * x1 + 2 * linv * lt * cx + lt * lt * x2;
@@ -250,6 +288,7 @@ export class OfficeSceneController {
         activity: agent.activity,
         moving,
         tick: this.tick,
+        quotaPct: agent.quota?.primaryRemainingPct ?? null,
       });
 
       // RPG Cream Speech Tag above active / error / delegating minions
@@ -261,7 +300,6 @@ export class OfficeSceneController {
         const bx = Math.max(12, Math.min(SCENE_W - bw - 12, actor.x - bw / 2));
         const by = actor.deskY - 62;
 
-        // Hard 3px pixel drop shadow + cream dialog box
         drawPixelRect(ctx, bx + 3, by + 3, bw, 25, "#23201C");
         drawPixelRect(ctx, bx, by, bw, 25, "#FBF7EE");
         drawStrokeRect(ctx, bx, by, bw, 25, "#23201C", 2);
@@ -288,5 +326,30 @@ export class OfficeSceneController {
         ctx.fillText(bubbleText, bx + 26, by + 13);
       }
     }
+
+    // 4. Draw floating +XP popups
+    const nextPopups: FloatingXpPopup[] = [];
+    for (const pop of this.popups) {
+      const age = pop.ageMs + params.dtMs;
+      if (age >= 1800) continue;
+      nextPopups.push({ ...pop, ageMs: age });
+
+      const progress = age / 1800;
+      const py = pop.y - progress * 36;
+      const alpha = progress > 0.65 ? Math.max(0, 1 - (progress - 0.65) / 0.35) : 1;
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.font = "700 12px 'JetBrains Mono', ui-monospace, monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = "#1C1B18";
+      ctx.strokeText(pop.text, pop.x, py);
+      ctx.fillStyle = "#F6E27F";
+      ctx.fillText(pop.text, pop.x, py);
+      ctx.restore();
+    }
+    this.popups = nextPopups;
   }
 }
