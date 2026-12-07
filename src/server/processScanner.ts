@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { readlinkSync } from "node:fs";
+import { existsSync, readlinkSync, realpathSync } from "node:fs";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -42,6 +42,7 @@ export interface DetectedStandalone {
 export interface ProcessScanResult {
   relays: DetectedRelay[];
   standalone: DetectedStandalone[];
+  workspaceDirs: string[];
 }
 
 const RELAY_PATH_RE = /([a-z0-9_-]+)-delegate\/scripts\/relay\.mjs/i;
@@ -70,10 +71,7 @@ const AGENT_BINARY_PATTERNS: Array<{ agentId: string; test: (comm: string, args:
   {
     agentId: "kiro",
     test: (comm, args) =>
-      comm === "kiro-cli" ||
-      comm === "kiro" ||
-      /(?:^|\/|\s)kiro-cli(?:\s|$)/.test(args.split(/\s+/)[0] || "") ||
-      /(?:^|\/|\s)kiro(?:\s|$)/.test(args.split(/\s+/)[0] || ""),
+      comm === "kiro-cli" || /(?:^|\/|\s)kiro-cli(?:\s|$)/.test(args.split(/\s+/)[0] || ""),
   },
   {
     agentId: "copilot",
@@ -93,10 +91,10 @@ const AGENT_BINARY_PATTERNS: Array<{ agentId: string; test: (comm: string, args:
 ];
 
 const IGNORE_ARGS_RE =
-  /(agent-minions|delegate-setup\/scripts\/discover\.mjs|\/proc\/|ps -eo|--version\b|auth status|login status|auth list|\bwhoami\b|\bchangelog\b|\bwhich\b)/i;
+  /(agent-minions|delegate-setup\/scripts\/discover\.mjs|\/proc\/|ps -eo|--version\b|auth status|login status|auth list|\bwhoami\b|\bchangelog\b|\bwhich\b|while\s+pgrep|\bpgrep\b|\bsleep\b)/i;
 
 const ELECTRON_OR_IDE_RE =
-  /(--type=renderer|--type=zygote|--type=gpu-process|--type=utility|language_server|crashpad_handler|chrome-sandbox)/i;
+  /(--type=(renderer|zygote|gpu-process|utility)|language_server|crashpad_handler|chrome-sandbox|\/opt\/kiro-ide\/|\/opt\/claude-desktop\/|antigravity-desktop|tsserver\.js|typingsInstaller\.js|jsonServerMain|serverWorkerMain|--node-ipc\b|--clientProcessId=|\bapp-server\b|\/\.kiro\/extensions\/|\/\.vscode\/extensions\/|\b--hub\b|--hub-port=|opencode-cli\s+serve|opencode-pty\s+daemon|cowork-linux-helper|chrome-native-host)/i;
 
 export function parseProcessTable(stdout: string): ProcessEntry[] {
   const entries: ProcessEntry[] = [];
@@ -160,11 +158,41 @@ function getFlagValue(tokens: string[], flag: string): string | null {
   return null;
 }
 
+function getAllFlagValues(tokens: string[], flag: string): string[] {
+  const values: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t === flag && i + 1 < tokens.length) {
+      values.push(tokens[i + 1]);
+    } else if (t.startsWith(`${flag}=`)) {
+      values.push(t.slice(flag.length + 1));
+    }
+  }
+  return values;
+}
+
+function isInteractiveClaudeWrapper(proc: ProcessEntry): boolean {
+  return (
+    proc.args.includes("--input-format stream-json") &&
+    proc.args.includes("--permission-prompt-tool=stdio")
+  );
+}
+
 function classifyAgentProcess(proc: ProcessEntry): string | null {
   if (IGNORE_ARGS_RE.test(proc.args)) return null;
   if (ELECTRON_OR_IDE_RE.test(proc.args)) return null;
+  if (isInteractiveClaudeWrapper(proc)) return null;
   // Exclude shells running grep/wrappers unless it's the actual CLI binary
-  if (proc.comm === "sh" || proc.comm === "bash" || proc.comm === "zsh") return null;
+  if (
+    proc.comm === "sh" ||
+    proc.comm === "bash" ||
+    proc.comm === "zsh" ||
+    proc.comm === "timeout" ||
+    proc.comm === "sleep" ||
+    proc.comm === "pgrep"
+  ) {
+    return null;
+  }
 
   for (const matcher of AGENT_BINARY_PATTERNS) {
     if (matcher.test(proc.comm, proc.args)) {
@@ -183,6 +211,26 @@ function classifyAgentProcess(proc: ProcessEntry): string | null {
   return null;
 }
 
+function classifyAncestorIdeOrAgent(proc: ProcessEntry): string | null {
+  if (
+    /\/opt\/kiro-ide\/kiro\b|\.kiro\//i.test(proc.args) ||
+    proc.comm === "kiro" ||
+    proc.comm === "kiro-cli"
+  ) {
+    return "kiro";
+  }
+  if (/antigravity/i.test(proc.args) || /antigravity/i.test(proc.comm)) {
+    return "agy";
+  }
+  if (/claude-desktop/i.test(proc.args) || proc.comm === "claude-desktop") {
+    return "claude";
+  }
+  if (/opencode/i.test(proc.args) || proc.comm === "opencode-cli") {
+    return "opencode";
+  }
+  return classifyAgentProcess(proc);
+}
+
 function findParentAgentId(
   startPid: number,
   byPid: Map<number, ProcessEntry>,
@@ -193,12 +241,8 @@ function findParentAgentId(
   while (cursor && !visited.has(cursor.pid)) {
     visited.add(cursor.pid);
     if (cursor.pid === selfPid) return null;
-    const matched = classifyAgentProcess(cursor);
+    const matched = classifyAncestorIdeOrAgent(cursor);
     if (matched) return matched;
-    // Also detect Antigravity IDE / language server ancestors if running inside Antigravity
-    if (/antigravity/i.test(cursor.args) || /antigravity/i.test(cursor.comm)) {
-      return "agy";
-    }
     if (cursor.ppid <= 1) break;
     cursor = byPid.get(cursor.ppid);
   }
@@ -220,6 +264,30 @@ function collectDescendants(rootPid: number, childrenByPpid: Map<number, number[
   return out;
 }
 
+function isActualRelayNodeProcess(proc: ProcessEntry): boolean {
+  if (IGNORE_ARGS_RE.test(proc.args)) return false;
+  if (proc.comm === "timeout" || proc.comm === "bash" || proc.comm === "sh" || proc.comm === "zsh") {
+    return false;
+  }
+  const tokens = tokenizeArgs(proc.args);
+  const bin = tokens[0] || "";
+  if (proc.comm === "node" || /(?:^|\/)node$/.test(bin)) {
+    return RELAY_PATH_RE.test(proc.args);
+  }
+  return false;
+}
+
+function normalizeWorkspaceDir(dir: string): string {
+  try {
+    if (existsSync(dir)) {
+      return realpathSync(dir);
+    }
+  } catch {
+    // fallback
+  }
+  return dir;
+}
+
 export function detectRunningAgents(
   processes: ProcessEntry[],
   options: { selfPid?: number; resolveCwd?: (pid: number) => string | null } = {},
@@ -236,14 +304,39 @@ export function detectRunningAgents(
 
   const relays: DetectedRelay[] = [];
   const ownedPids = new Set<number>();
+  const workspaceSet = new Set<string>();
+
+  const addWorkspace = (dir: string | null | undefined) => {
+    if (!dir || dir === "/" || dir === "/tmp") return;
+    workspaceSet.add(normalizeWorkspaceDir(dir));
+  };
 
   for (const proc of processes) {
     if (proc.pid === options.selfPid) continue;
+    const tokens = tokenizeArgs(proc.args);
+
+    for (const dir of getAllFlagValues(tokens, "--add-dir")) {
+      addWorkspace(dir);
+    }
+    const cdFlag = getFlagValue(tokens, "--cd");
+    if (cdFlag) {
+      addWorkspace(cdFlag);
+    }
+
+    // Collect cwd of shells running under Kiro / Antigravity / Claude / OpenCode
+    if (proc.comm === "zsh" || proc.comm === "bash" || proc.comm === "sh") {
+      const parentIde = findParentAgentId(proc.ppid, byPid, options.selfPid);
+      if (parentIde) {
+        const shellCwd = proc.cwd ?? options.resolveCwd?.(proc.pid) ?? null;
+        if (shellCwd) addWorkspace(shellCwd);
+      }
+    }
+
+    if (!isActualRelayNodeProcess(proc)) continue;
     const relayMatch = proc.args.match(RELAY_PATH_RE);
     if (!relayMatch) continue;
 
     const agentId = relayMatch[1].toLowerCase();
-    const tokens = tokenizeArgs(proc.args);
     const parentAgentId = findParentAgentId(proc.ppid, byPid, options.selfPid);
     const childPids = collectDescendants(proc.pid, childrenByPpid);
 
@@ -252,7 +345,8 @@ export function detectRunningAgents(
       ownedPids.add(cpid);
     }
 
-    const workdir = getFlagValue(tokens, "--cd") ?? proc.cwd ?? options.resolveCwd?.(proc.pid) ?? null;
+    const workdir = cdFlag ?? proc.cwd ?? options.resolveCwd?.(proc.pid) ?? null;
+    if (workdir) addWorkspace(workdir);
 
     relays.push({
       pid: proc.pid,
@@ -279,23 +373,29 @@ export function detectRunningAgents(
     const agentId = classifyAgentProcess(proc);
     if (!agentId) continue;
 
-    // Avoid duplicating a parent + child of the exact same agent CLI
     const parentProc = byPid.get(proc.ppid);
     if (parentProc && classifyAgentProcess(parentProc) === agentId) {
       continue;
     }
+
+    const workdir = proc.cwd ?? options.resolveCwd?.(proc.pid) ?? null;
+    if (workdir) addWorkspace(workdir);
 
     standalone.push({
       pid: proc.pid,
       ppid: proc.ppid,
       elapsedSec: proc.elapsedSec,
       agentId,
-      workdir: proc.cwd ?? options.resolveCwd?.(proc.pid) ?? null,
+      workdir,
       args: proc.args,
     });
   }
 
-  return { relays, standalone };
+  return {
+    relays,
+    standalone,
+    workspaceDirs: Array.from(workspaceSet),
+  };
 }
 
 function readLinuxProcCwd(pid: number): string | null {
@@ -318,6 +418,6 @@ export async function scanProcesses(): Promise<ProcessScanResult> {
       resolveCwd: readLinuxProcCwd,
     });
   } catch {
-    return { relays: [], standalone: [] };
+    return { relays: [], standalone: [], workspaceDirs: [] };
   }
 }

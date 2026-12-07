@@ -14,7 +14,7 @@ import type {
   TaskStatus,
 } from "../shared/types.js";
 import type { ParsedRelayArtifact } from "./artifactWatcher.js";
-import type { DetectedRelay, DetectedStandalone, ProcessScanResult } from "./processScanner.js";
+import type { DetectedRelay, ProcessScanResult } from "./processScanner.js";
 
 const MAX_HISTORY_TASKS = 150;
 const MAX_EVENTS = 120;
@@ -66,13 +66,14 @@ export class MonitorStore extends EventEmitter {
   private fleetAgents: AgentInfo[] = [];
   private lanes: FleetLane[] = [];
 
-  private processResult: ProcessScanResult = { relays: [], standalone: [] };
+  private processResult: ProcessScanResult = { relays: [], standalone: [], workspaceDirs: [] };
   private artifacts: ParsedRelayArtifact[] = [];
 
   private persistedTasks = new Map<string, DelegationTask>();
   private apiTasks = new Map<string, DelegationTask>();
   private demoTasks = new Map<string, DelegationTask>();
   private apiAgentOverrides = new Map<string, ApiAgentOverride>();
+  private knownParentsByDir = new Map<string, string>();
 
   private events: MonitorEvent[] = [];
   private lastRelayKeys = new Set<string>();
@@ -224,13 +225,20 @@ export class MonitorStore extends EventEmitter {
     for (const relay of processResult.relays) {
       const key = `relay:${relay.pid}:${relay.agentId}`;
       currentRelayKeys.add(key);
+
+      const matched = this.findMatchingArtifactForRelay(relay);
+      if (relay.parentAgentId) {
+        if (relay.outDir) this.knownParentsByDir.set(relay.outDir, relay.parentAgentId);
+        if (matched) this.knownParentsByDir.set(matched.artifactDir, relay.parentAgentId);
+      }
+
       if (!this.lastRelayKeys.has(key)) {
         const from = relay.parentAgentId || "user";
         this.pushEvent({
           type: "delegation_started",
           agentId: relay.agentId,
           parentAgentId: relay.parentAgentId,
-          taskId: key,
+          taskId: matched ? `artifact:${matched.artifactDir}` : key,
           message: `${from} delegated ${relay.lane ? `[${relay.lane}] ` : ""}to ${relay.agentId}`,
           level: "info",
         });
@@ -254,8 +262,8 @@ export class MonitorStore extends EventEmitter {
           parentAgentId: task.parentAgentId,
           taskId: task.id,
           message: ok
-            ? `${task.agentId} finished ${task.lane ? `[${task.lane}] ` : ""}task`
-            : `${task.agentId} ${task.status}: ${task.errorMessage || task.briefSummary}`,
+            ? `${task.parentAgentId ? `${task.parentAgentId} → ` : ""}${task.agentId} finished ${task.lane ? `[${task.lane}] ` : ""}${task.briefSummary}`
+            : `${task.parentAgentId ? `${task.parentAgentId} → ` : ""}${task.agentId} ${task.status}: ${task.errorMessage || task.briefSummary}`,
           level: ok ? "success" : "error",
         });
       }
@@ -547,10 +555,16 @@ export class MonitorStore extends EventEmitter {
     relay: DetectedRelay | null,
   ): DelegationTask {
     const workdir = art.workdir ?? relay?.workdir ?? null;
+    const parentAgentId =
+      relay?.parentAgentId ??
+      this.knownParentsByDir.get(art.artifactDir) ??
+      art.parentHint ??
+      null;
+
     return {
       id,
       source: "relay",
-      parentAgentId: relay?.parentAgentId ?? null,
+      parentAgentId,
       agentId: art.agentId || relay?.agentId || "unknown",
       lane: art.lane ?? relay?.lane ?? null,
       model: art.model ?? relay?.model ?? null,
@@ -582,18 +596,28 @@ export class MonitorStore extends EventEmitter {
       tasks.set(id, task);
     }
 
-    // 2. Active relays (enriched with matching artifact dir)
-    const matchedArtifactDirs = new Set<string>();
+    // 2. Scanned artifacts (including active/completed workspace task folders)
+    for (const art of this.artifacts) {
+      if (!art.agentId) continue;
+      const id = `artifact:${art.artifactDir}`;
+      if (!tasks.has(id) || art.status === "running") {
+        const matchedRelay = this.findMatchingRelayForArtifact(art);
+        tasks.set(id, this.artifactToTask(id, art, matchedRelay));
+      }
+    }
+
+    // 3. Active relays (enriched with matching artifact dir)
     for (const relay of this.processResult.relays) {
       const art = this.findMatchingArtifactForRelay(relay);
-      if (art) matchedArtifactDirs.add(art.artifactDir);
       const id = art ? `artifact:${art.artifactDir}` : `relay:${relay.pid}`;
       const startedAt =
         art?.startedAt || new Date(Date.now() - relay.elapsedSec * 1000).toISOString();
       tasks.set(id, {
         id,
         source: "relay",
-        parentAgentId: relay.parentAgentId,
+        parentAgentId:
+          relay.parentAgentId ??
+          (art ? this.knownParentsByDir.get(art.artifactDir) ?? art.parentHint : null),
         agentId: relay.agentId,
         lane: relay.lane ?? art?.lane ?? null,
         model: relay.model ?? art?.model ?? null,
@@ -617,7 +641,7 @@ export class MonitorStore extends EventEmitter {
       });
     }
 
-    // 3. Standalone running CLI processes (when not owned by a relay)
+    // 4. Standalone running CLI processes (when not owned by a relay)
     for (const proc of this.processResult.standalone) {
       const id = `proc:${proc.pid}`;
       tasks.set(id, {
@@ -647,12 +671,12 @@ export class MonitorStore extends EventEmitter {
       });
     }
 
-    // 4. API active tasks
+    // 5. API active tasks
     for (const [id, task] of this.apiTasks) {
       tasks.set(id, task);
     }
 
-    // 5. Demo tasks (when enabled)
+    // 6. Demo tasks (when enabled)
     if (this.demoMode) {
       for (const [id, task] of this.demoTasks) {
         tasks.set(id, task);
@@ -710,7 +734,6 @@ export class MonitorStore extends EventEmitter {
       return existing;
     };
 
-    // Tally stats & find active work per agent
     const activeByAgent = new Map<string, DelegationTask[]>();
     const delegatingFrom = new Map<string, DelegationTask[]>();
     const latestErrorByAgent = new Map<string, DelegationTask>();

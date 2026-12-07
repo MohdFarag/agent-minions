@@ -27,6 +27,7 @@ async function main(): Promise<void> {
       demo: { type: "boolean", default: false },
       "data-dir": { type: "string" },
       cwd: { type: "string" },
+      watch: { type: "string", multiple: true },
       help: { type: "boolean", short: "h" },
     },
     allowPositionals: true,
@@ -36,7 +37,7 @@ async function main(): Promise<void> {
     console.log(`Agent Minions — 2D pixel-art virtual office & AI delegation monitor
 
 Usage:
-  agent-minions [--port 4747] [--host 127.0.0.1] [--demo] [--data-dir PATH]
+  agent-minions [--port 4747] [--host 127.0.0.1] [--demo] [--data-dir PATH] [--watch DIR]
 `);
     return;
   }
@@ -44,6 +45,16 @@ Usage:
   const port = Number(values.port ?? process.env.PORT ?? 4747);
   const host = values.host ?? process.env.HOST ?? "127.0.0.1";
   const workCwd = values.cwd || process.cwd();
+
+  const envWatches = (process.env.AGENT_MINIONS_WATCH_DIRS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const cliWatches = (values.watch || [])
+    .flatMap((s) => s.split(","))
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const staticWatchDirs = Array.from(new Set([...envWatches, ...cliWatches, workCwd]));
 
   const store = new MonitorStore({
     dataDir: values["data-dir"],
@@ -70,7 +81,8 @@ Usage:
       const extraDirs = procRes.relays
         .map((r) => r.outDir)
         .filter((d): d is string => Boolean(d));
-      const artifacts = scanRelayArtifacts(undefined, extraDirs);
+      const allWorkspaceDirs = Array.from(new Set([...procRes.workspaceDirs, ...staticWatchDirs]));
+      const artifacts = scanRelayArtifacts(undefined, extraDirs, undefined, allWorkspaceDirs);
       store.updateProcessesAndArtifacts(procRes, artifacts);
     } finally {
       scanning = false;

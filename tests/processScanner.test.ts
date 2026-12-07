@@ -7,7 +7,7 @@ describe("processScanner", () => {
       "100 1 1200 agy agy --chat",
       "101 100 15 node node /home/user/.agents/skills/codex-delegate/scripts/relay.mjs --lane feature --cd /repo/api --model gpt-6.2-sol --effort high",
       "102 101 14 codex codex exec --model gpt-6.2-sol",
-      "200 1 800 claude claude --dangerously-skip-permissions",
+      "200 1 800 claude claude --model opus",
       "201 200 10 node node /home/user/.agents/skills/kiro-delegate/scripts/relay.mjs --brief /tmp/b.txt --cd /repo/web --edit",
       "202 201 9 kiro-cli kiro-cli chat --v3 --no-interactive",
       "300 1 400 opencode opencode",
@@ -34,9 +34,50 @@ describe("processScanner", () => {
     expect(kiroRelay?.workdir).toBe("/repo/web");
     expect(kiroRelay?.childPids).toContain(202);
 
-    // agy (100), claude (200), opencode (300) are standalone; 102 and 202 are owned by relays; 400 is selfPid
     const standaloneIds = result.standalone.map((s) => s.agentId).sort();
     expect(standaloneIds).toEqual(["agy", "claude", "opencode"]);
+  });
+
+  it("filters out IDE background daemons, tsserver, app-server, and pgrep polling wrappers", () => {
+    const samplePs = [
+      "183573 1 45000 kiro /opt/kiro-ide/kiro",
+      "184725 183573 45000 kiro /opt/kiro-ide/kiro --type=utility",
+      "184865 183573 45000 kiro /opt/kiro-ide/kiro --type=utility --utility-sub-type=node.mojom",
+      "185109 184725 45000 codex /home/user/.kiro/extensions/openai.chatgpt/codex -c features.code_mode_host=true app-server --analytics-default-enabled",
+      "186078 184725 45000 agy /home/user/.gemini/bin/agy --hub --hub-port=34871 --app_data_dir=antigravity --add-dir=/work/kiro-wt",
+      "2453785 184725 15000 kiro /opt/kiro-ide/kiro /opt/kiro-ide/resources/app/extensions/node_modules/typescript/lib/tsserver.js",
+      "187181 184725 45000 kiro /opt/kiro-ide/kiro /opt/kiro-ide/resources/app/extensions/json-language-features/server/dist/node/jsonServerMain --node-ipc --clientProcessId=184725",
+      "725127 1 23000 opencode-cli /home/user/.config/ai.opencode.desktop/cli/2.4.3/opencode-cli serve --service",
+      "3357277 3357276 3700 claude /home/user/.config/Claude/claude-code/2.1.335/claude --output-format stream-json --verbose --input-format stream-json --permission-prompt-tool=stdio",
+      '3533607 3404785 1600 timeout timeout 1700 bash -c while pgrep -f "relay.mjs --brief .agents/tasks/impl/slice-1f.txt" >/dev/null; do sleep 15; done',
+    ].join("\n");
+
+    const entries = parseProcessTable(samplePs);
+    const result = detectRunningAgents(entries);
+
+    expect(result.relays).toHaveLength(0);
+    expect(result.standalone).toHaveLength(0);
+    expect(result.workspaceDirs).toContain("/work/kiro-wt");
+  });
+
+  it("attributes a relay spawned inside Kiro IDE integrated terminal to parentAgentId=kiro", () => {
+    const samplePs = [
+      "183573 1 45000 kiro /opt/kiro-ide/kiro",
+      "184865 183573 45000 kiro /opt/kiro-ide/kiro --type=utility",
+      "3404785 184865 3300 zsh /usr/bin/zsh -i",
+      "3600001 3404785 12 node node /home/user/.agents/skills/agy-delegate/scripts/relay.mjs --brief .agents/tasks/impl/slice-1f.txt --cd /work/kiro-wt --out-dir /work/kiro-wt/.agents/tasks/impl/slice-1f-run",
+      "3600002 3600001 11 agy /home/user/.gemini/bin/agy --print --dangerously-skip-permissions",
+    ].join("\n");
+
+    const entries = parseProcessTable(samplePs);
+    const result = detectRunningAgents(entries);
+
+    expect(result.relays).toHaveLength(1);
+    expect(result.relays[0].agentId).toBe("agy");
+    expect(result.relays[0].parentAgentId).toBe("kiro");
+    expect(result.relays[0].workdir).toBe("/work/kiro-wt");
+    expect(result.relays[0].outDir).toBe("/work/kiro-wt/.agents/tasks/impl/slice-1f-run");
+    expect(result.standalone).toHaveLength(0);
   });
 
   it("ignores version and auth probe commands", () => {

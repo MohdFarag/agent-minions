@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { TaskActivity, TaskStatus } from "../shared/types.js";
@@ -6,6 +6,7 @@ import type { TaskActivity, TaskStatus } from "../shared/types.js";
 export interface ParsedRelayArtifact {
   artifactDir: string;
   agentId: string | null;
+  parentHint: string | null;
   lane: string | null;
   model: string | null;
   effort: string | null;
@@ -24,6 +25,8 @@ export interface ParsedRelayArtifact {
   recentLogs: string[];
 }
 
+const KNOWN_ORCHESTRATORS = new Set(["kiro", "claude", "codex", "agy", "opencode", "copilot"]);
+
 function safeReadText(filePath: string, maxBytes = 64 * 1024): string | null {
   try {
     if (!existsSync(filePath)) return null;
@@ -38,7 +41,7 @@ export function summarizeBrief(raw: string | null): string {
   if (!raw) return "Delegated task";
   const lines = raw
     .split(/\r?\n/)
-    .map((l) => l.replace(/^#+\s*/, "").trim())
+    .map((l) => l.replace(/^#+\s*/, "").replace(/<\/?[a-zA-Z0-9_-]+>/g, "").trim())
     .filter((l) => l.length > 0 && !l.startsWith("---"));
   const first = lines[0] || "Delegated task";
   return first.length > 110 ? `${first.slice(0, 107)}...` : first;
@@ -116,6 +119,10 @@ export function parseEventsJsonlTail(content: string | null): {
   };
 }
 
+function cleanPorcelainPath(entry: string): string {
+  return entry.replace(/^\s*[MADRCU?!]{1,2}\s+/, "").trim();
+}
+
 function parseKiroChangedFiles(before: string | null, after: string | null): string[] {
   if (!after) return [];
   const beforeSet = new Set(
@@ -129,7 +136,7 @@ function parseKiroChangedFiles(before: string | null, after: string | null): str
     const trimmed = line.trim();
     if (!trimmed) continue;
     if (!beforeSet.has(trimmed)) {
-      const filePart = trimmed.replace(/^[A-Z?!]{1,2}\s+/, "").trim();
+      const filePart = cleanPorcelainPath(trimmed);
       if (filePart) files.push(filePart);
     }
   }
@@ -145,7 +152,19 @@ function mapResultStatus(rawStatus: unknown): TaskStatus {
   return "failed";
 }
 
+function normalizeToolName(raw: string): string | null {
+  const low = raw.trim().toLowerCase();
+  if (!low) return null;
+  if (low === "antigravity") return "agy";
+  if (low === "kiro-cli") return "kiro";
+  return low;
+}
+
 function inferAgentFromResult(result: Record<string, unknown>, dirName: string): string | null {
+  if (typeof result.tool === "string") {
+    const normalized = normalizeToolName(result.tool);
+    if (normalized) return normalized;
+  }
   if (typeof result.claudeVersion === "string" || result.status === "claude_unavailable") return "claude";
   if (typeof result.codexVersion === "string" || result.status === "codex_unavailable") return "codex";
   if (typeof result.agyVersion === "string" || result.status === "agy_unavailable") return "agy";
@@ -161,6 +180,15 @@ function inferAgentFromResult(result: Record<string, unknown>, dirName: string):
   return null;
 }
 
+function inferParentHint(workdir: string | null, agentId: string | null): string | null {
+  if (!workdir) return null;
+  const base = basename(workdir).toLowerCase();
+  if (KNOWN_ORCHESTRATORS.has(base) && base !== agentId) {
+    return base;
+  }
+  return null;
+}
+
 export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | null {
   if (!existsSync(dirPath)) return null;
   let dirStat;
@@ -171,16 +199,23 @@ export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | nu
     return null;
   }
 
-  const dirName = basename(dirPath);
-  const briefRaw = safeReadText(join(dirPath, "brief.txt"), 16 * 1024);
+  let canonicalDir = dirPath;
+  try {
+    canonicalDir = realpathSync(dirPath);
+  } catch {
+    // keep dirPath
+  }
+
+  const dirName = basename(canonicalDir);
+  const briefRaw = safeReadText(join(canonicalDir, "brief.txt"), 16 * 1024);
   const eventsRaw =
-    safeReadText(join(dirPath, "events.jsonl")) ??
-    safeReadText(join(dirPath, "agy.log")) ??
-    safeReadText(join(dirPath, "stdout.log"));
+    safeReadText(join(canonicalDir, "events.jsonl")) ??
+    safeReadText(join(canonicalDir, "agy.log")) ??
+    safeReadText(join(canonicalDir, "stdout.log"));
   const stderrRaw =
-    safeReadText(join(dirPath, "stderr.txt"), 16 * 1024) ??
-    safeReadText(join(dirPath, "stderr.log"), 16 * 1024);
-  const resultRaw = safeReadText(join(dirPath, "result.json"), 128 * 1024);
+    safeReadText(join(canonicalDir, "stderr.txt"), 16 * 1024) ??
+    safeReadText(join(canonicalDir, "stderr.log"), 16 * 1024);
+  const resultRaw = safeReadText(join(canonicalDir, "result.json"), 128 * 1024);
 
   const parsedTail = parseEventsJsonlTail(eventsRaw);
   const stderrLines = stderrRaw
@@ -203,6 +238,9 @@ export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | nu
   if (result) {
     const status = mapResultStatus(result.status);
     const agentId = inferAgentFromResult(result, dirName);
+    const workdir = typeof result.workdir === "string" ? result.workdir : null;
+    const parentHint = inferParentHint(workdir, agentId);
+
     const startedAt =
       typeof result.startedAt === "string"
         ? result.startedAt
@@ -215,7 +253,10 @@ export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | nu
 
     let touchedFiles: string[] = [];
     if (Array.isArray(result.touchedFiles)) {
-      touchedFiles = result.touchedFiles.filter((f): f is string => typeof f === "string");
+      touchedFiles = result.touchedFiles
+        .filter((f): f is string => typeof f === "string")
+        .map(cleanPorcelainPath)
+        .filter(Boolean);
     } else if (typeof result.gitStatusAfter === "string") {
       touchedFiles = parseKiroChangedFiles(
         typeof result.gitStatusBefore === "string" ? result.gitStatusBefore : null,
@@ -231,17 +272,20 @@ export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | nu
       typeof result.error === "string" && result.error
         ? result.error
         : status !== "completed"
-          ? tailFromResult.slice(-3).join("\n") || stderrLines.slice(-3).join("\n") || `Exited with status ${String(result.status)}`
+          ? tailFromResult.slice(-3).join("\n") ||
+            stderrLines.slice(-3).join("\n") ||
+            `Exited with status ${String(result.status)}${typeof result.exitCode === "number" ? ` (exit ${result.exitCode})` : ""}`
           : null;
 
     const finalMessage =
       typeof result.finalMessage === "string" && result.finalMessage.trim()
         ? result.finalMessage.trim()
-        : safeReadText(join(dirPath, "final.txt"), 16 * 1024);
+        : safeReadText(join(canonicalDir, "final.txt"), 16 * 1024);
 
     return {
-      artifactDir: dirPath,
+      artifactDir: canonicalDir,
       agentId,
+      parentHint,
       lane: typeof result.lane === "string" ? result.lane : null,
       model: typeof result.model === "string" ? result.model : null,
       effort:
@@ -250,7 +294,7 @@ export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | nu
           : typeof result.variant === "string"
             ? result.variant
             : null,
-      workdir: typeof result.workdir === "string" ? result.workdir : null,
+      workdir,
       status,
       activity: status === "running" ? parsedTail.activity : "idle",
       briefSummary: summarizeBrief(briefRaw),
@@ -267,9 +311,15 @@ export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | nu
   }
 
   // Still running (or crashed before result.json)
+  let inferredAgent: string | null = dirName.startsWith("kiro-delegate-") ? "kiro" : null;
+  if (!inferredAgent && existsSync(join(canonicalDir, "agy.log"))) {
+    inferredAgent = "agy";
+  }
+
   return {
-    artifactDir: dirPath,
-    agentId: dirName.startsWith("kiro-delegate-") ? "kiro" : null,
+    artifactDir: canonicalDir,
+    agentId: inferredAgent,
+    parentHint: null,
     lane: null,
     model: null,
     effort: null,
@@ -289,20 +339,78 @@ export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | nu
   };
 }
 
+function isRunArtifactDir(dirPath: string): boolean {
+  if (existsSync(join(dirPath, "result.json"))) return true;
+  const hasBrief = existsSync(join(dirPath, "brief.txt"));
+  const hasLog =
+    existsSync(join(dirPath, "agy.log")) ||
+    existsSync(join(dirPath, "events.jsonl")) ||
+    existsSync(join(dirPath, "stdout.log"));
+  return hasBrief && hasLog;
+}
+
+export function scanWorkspaceTaskDirs(workspaceDirs: string[]): string[] {
+  const discovered = new Set<string>();
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > 3 || !existsSync(dir)) return;
+    if (isRunArtifactDir(dir)) {
+      try {
+        discovered.add(realpathSync(dir));
+      } catch {
+        discovered.add(dir);
+      }
+      return;
+    }
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      if (ent.name === "node_modules" || ent.name === ".git") continue;
+      walk(join(dir, ent.name), depth + 1);
+    }
+  };
+
+  for (const ws of workspaceDirs) {
+    if (!ws) continue;
+    for (const sub of [".agents/tasks", ".agents/runs"]) {
+      const candidate = join(ws, sub);
+      if (existsSync(candidate)) {
+        walk(candidate, 0);
+      }
+    }
+  }
+
+  return Array.from(discovered);
+}
+
 export function scanRelayArtifacts(
   baseTmpDir: string = tmpdir(),
   extraDirs: string[] = [],
-  maxAgeMs = 24 * 60 * 60 * 1000,
+  maxAgeMs = 48 * 60 * 60 * 1000,
+  workspaceDirs: string[] = [],
 ): ParsedRelayArtifact[] {
   const dirs = new Set<string>();
   const now = Date.now();
+
+  const addDir = (p: string) => {
+    if (!p || !existsSync(p)) return;
+    try {
+      dirs.add(realpathSync(p));
+    } catch {
+      dirs.add(p);
+    }
+  };
 
   const relayRoot = join(baseTmpDir, "delegate-relay");
   if (existsSync(relayRoot)) {
     try {
       for (const entry of readdirSync(relayRoot)) {
-        const full = join(relayRoot, entry);
-        dirs.add(full);
+        addDir(join(relayRoot, entry));
       }
     } catch {
       // ignore unreadable temp dir
@@ -312,7 +420,7 @@ export function scanRelayArtifacts(
   try {
     for (const entry of readdirSync(baseTmpDir)) {
       if (entry.startsWith("kiro-delegate-")) {
-        dirs.add(join(baseTmpDir, entry));
+        addDir(join(baseTmpDir, entry));
       }
     }
   } catch {
@@ -320,9 +428,11 @@ export function scanRelayArtifacts(
   }
 
   for (const extra of extraDirs) {
-    if (extra && existsSync(extra)) {
-      dirs.add(extra);
-    }
+    addDir(extra);
+  }
+
+  for (const wsRunDir of scanWorkspaceTaskDirs(workspaceDirs)) {
+    addDir(wsRunDir);
   }
 
   const results: ParsedRelayArtifact[] = [];

@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -97,6 +97,72 @@ describe("artifactWatcher", () => {
     const kiroArt = parsed.find((p) => p.agentId === "kiro");
     expect(kiroArt?.status).toBe("completed");
     expect(kiroArt?.touchedFiles).toEqual(["src/Header.tsx"]);
+  });
+
+  it("discovers workspace .agents/tasks runs with tool & parentHint attribution", () => {
+    const root = mkdtempSync(join(tmpdir(), "am-ws-test-"));
+    tempRoots.push(root);
+
+    const worktree = join(root, "erpoida-worktrees", "kiro");
+    const sliceDir = join(worktree, ".agents", "tasks", "impl", "slice-1f-run");
+    const reviewDir = join(worktree, ".agents", "tasks", "plan-review", "round3");
+    mkdirSync(sliceDir, { recursive: true });
+    mkdirSync(reviewDir, { recursive: true });
+
+    writeFileSync(join(sliceDir, "brief.txt"), "Implement slice 1f-a and run verification gates", "utf8");
+    writeFileSync(join(sliceDir, "agy.log"), "[streamGenerateContent] Edit flows.service.ts\n", "utf8");
+    writeFileSync(
+      join(sliceDir, "result.json"),
+      JSON.stringify({
+        schema: "delegate-relay.result.v1",
+        tool: "agy",
+        workdir: worktree,
+        model: "gemini-4-neon-xhigh",
+        agyVersion: "1.5.21",
+        startedAt: "2026-12-07T08:28:45.537Z",
+        finishedAt: "2026-12-07T08:58:56.223Z",
+        status: "failed",
+        exitCode: 3,
+        touchedFiles: [" M apps/api/src/flows/flows.service.ts", "?? apps/api/src/packs/new.ts"],
+      }),
+      "utf8",
+    );
+
+    writeFileSync(join(reviewDir, "brief.txt"), "Review plan round 3", "utf8");
+    writeFileSync(
+      join(reviewDir, "result.json"),
+      JSON.stringify({
+        schema: "delegate-relay.result.v1",
+        tool: "claude",
+        workdir: worktree,
+        model: "opus",
+        claudeVersion: "2.1.332",
+        startedAt: "2026-12-07T07:00:00.000Z",
+        finishedAt: "2026-12-07T07:05:00.000Z",
+        status: "completed",
+        exitCode: 0,
+      }),
+      "utf8",
+    );
+
+    const parsed = scanRelayArtifacts(root, [], 48 * 60 * 60 * 1000, [worktree]);
+    expect(parsed).toHaveLength(2);
+
+    const agyTask = parsed.find((p) => p.artifactDir === realpathSync(sliceDir));
+    expect(agyTask).toBeDefined();
+    expect(agyTask?.agentId).toBe("agy");
+    expect(agyTask?.parentHint).toBe("kiro");
+    expect(agyTask?.status).toBe("failed");
+    expect(agyTask?.exitCode).toBe(3);
+    expect(agyTask?.touchedFiles).toEqual([
+      "apps/api/src/flows/flows.service.ts",
+      "apps/api/src/packs/new.ts",
+    ]);
+
+    const claudeTask = parsed.find((p) => p.artifactDir === realpathSync(reviewDir));
+    expect(claudeTask?.agentId).toBe("claude");
+    expect(claudeTask?.parentHint).toBe("kiro");
+    expect(claudeTask?.status).toBe("completed");
   });
 
   it("infers activity from JSONL stream tail", () => {
