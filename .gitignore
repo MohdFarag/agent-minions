@@ -4,3 +4,4 @@ dist/
 *.log
 .agent-minions/
 coverage/
+.env

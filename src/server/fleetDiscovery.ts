@@ -159,7 +159,21 @@ function isExecutable(filePath: string): boolean {
   }
 }
 
+function getHostHome(): string {
+  return process.env.AGENT_MINIONS_HOST_HOME || homedir();
+}
+
+function getHostBinDirs(): string[] {
+  return (process.env.AGENT_MINIONS_HOST_BIN_DIRS || "")
+    .split(":")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 async function resolveBinary(names: string[]): Promise<string | null> {
+  const home = getHostHome();
+  const hostBinDirs = getHostBinDirs();
+
   for (const name of names) {
     try {
       const { stdout } = await execFileAsync("which", [name], { timeout: 1500 });
@@ -171,9 +185,15 @@ async function resolveBinary(names: string[]): Promise<string | null> {
       // Fallback to common user bin directories
     }
 
-    const home = homedir();
     for (const rel of EXTRA_BIN_DIRS) {
       const candidate = join(home, rel, name);
+      if (existsSync(candidate) && isExecutable(candidate)) {
+        return candidate;
+      }
+    }
+
+    for (const dir of hostBinDirs) {
+      const candidate = join(dir, name);
       if (existsSync(candidate) && isExecutable(candidate)) {
         return candidate;
       }
@@ -220,7 +240,7 @@ function parseVersion(raw: string, mode?: "first-line" | "colon-prefix"): string
 
 export function loadFleetLanes(cwd?: string): FleetLane[] {
   const lanesMap = new Map<string, FleetLane>();
-  const globalPath = join(homedir(), ".config", "delegate-skills", "config.json");
+  const globalPath = join(getHostHome(), ".config", "delegate-skills", "config.json");
 
   const readConfig = (filePath: string, source: "global" | "project") => {
     if (!existsSync(filePath)) return;

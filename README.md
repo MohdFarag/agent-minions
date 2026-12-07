@@ -87,6 +87,34 @@ npm start -- --port 4747 --host 127.0.0.1 --demo
 
 ---
 
+## Always-On Docker Service
+
+Run Agent Minions continuously in the background (with `restart: unless-stopped`, surviving terminal closes and reboots) while monitoring your host AI CLIs, running processes, and workspace relay artifacts:
+
+```bash
+cp .env.example .env
+# Edit .env so HOST_HOME / HOST_UID / HOST_GID / HOST_WORK_ROOT match your user (`id` & `$HOME`)
+docker compose up -d --build
+```
+
+Helper npm scripts:
+
+```bash
+npm run docker:up       # Build and start detached container
+npm run docker:logs     # Tail container logs
+npm run docker:restart  # Restart service
+npm run docker:down     # Stop and remove container
+```
+
+### How Host Monitoring Works Inside Docker
+
+- **`pid: host`**: Shares the host PID namespace so `ps` and `/proc/<pid>/cwd` see live host `claude`, `codex`, `agy`, `opencode`, `kiro-cli`, `copilot`, and `*-delegate/scripts/relay.mjs` trees.
+- **Read-only mounts (`:ro`)**: Mounts `${HOST_HOME}`, `${HOST_WORK_ROOT:-/mnt}`, `/tmp`, `/usr/bin`, and `/usr/local/bin` read-only so the container can inspect fleet binaries, `~/.config/delegate-skills/config.json`, temp artifacts, and `.agents/tasks` folders without modifying host files. Persistent `history.jsonl` is stored in the named `agent-minions-data` volume at `/data`.
+- **SELinux (`security_opt: [label=disable]`)**: Allows read-only inspection of host paths on SELinux-enforcing distributions (such as Fedora) without relabeling your home or work directories.
+- **Localhost binding**: Port `4747` is bound strictly to `127.0.0.1:4747`.
+
+---
+
 ## Optional Push API & Hook Integration
 
 Agent Minions works automatically for `delegate-skills` relays and local CLI processes. You can also push custom states from any script or hook:

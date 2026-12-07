@@ -1,0 +1,29 @@
+services:
+  agent-minions:
+    build: .
+    container_name: agent-minions
+    restart: unless-stopped
+    pid: host
+    security_opt:
+      - label=disable
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    ports:
+      - "127.0.0.1:${AGENT_MINIONS_PORT:-4747}:4747"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "4747"
+      HOME: "${HOST_HOME}"
+      AGENT_MINIONS_HOST_HOME: "${HOST_HOME}"
+      AGENT_MINIONS_HOST_BIN_DIRS: "/host/usr/bin:/host/usr/local/bin"
+      AGENT_MINIONS_DATA_DIR: "/data"
+      AGENT_MINIONS_WATCH_DIRS: "${AGENT_MINIONS_WATCH_DIRS:-}"
+    volumes:
+      - "${HOST_HOME}:${HOST_HOME}:ro"
+      - "${HOST_WORK_ROOT:-/mnt}:${HOST_WORK_ROOT:-/mnt}:ro"
+      - "/tmp:/tmp:ro"
+      - "/usr/bin:/host/usr/bin:ro"
+      - "/usr/local/bin:/host/usr/local/bin:ro"
+      - "agent-minions-data:/data"
+
+volumes:
+  agent-minions-data:
