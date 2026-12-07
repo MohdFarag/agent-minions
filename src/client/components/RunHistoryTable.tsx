@@ -91,12 +91,12 @@ export const RunHistoryTable: React.FC<RunHistoryTableProps> = ({
             ))}
           </select>
         </div>
-        <span style={{ color: "var(--text-muted)" }}>
+        <span style={{ color: "var(--text-muted)", fontFamily: "var(--mono)", fontSize: 11 }}>
           Showing {filtered.length} of {tasks.length} runs
         </span>
       </div>
 
-      <div className="card" style={{ padding: 0, overflow: "hidden" }}>
+      <div className="table-panel">
         <table className="history-table">
           <thead>
             <tr>
@@ -136,7 +136,7 @@ export const RunHistoryTable: React.FC<RunHistoryTableProps> = ({
                 <td style={{ maxWidth: 320 }}>
                   <div>{task.briefSummary}</div>
                   {task.errorMessage && (
-                    <div style={{ color: "#fca5a5", fontSize: 11, marginTop: 3 }}>
+                    <div style={{ color: "#f3a39e", fontSize: 11, marginTop: 3 }}>
                       {task.errorMessage.slice(0, 120)}
                     </div>
                   )}

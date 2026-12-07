@@ -27,21 +27,28 @@ export const DelegationGraph: React.FC<DelegationGraphProps> = ({
 
   const nodes = useMemo(() => {
     const hasUserEdge = visibleEdges.some((e) => e.fromAgentId === "user");
-    const list: Array<{ id: string; name: string; color: string; state: string; active: number; completed: number; failed: number }> =
-      agents.map((a) => ({
-        id: a.id,
-        name: a.name,
-        color: a.color,
-        state: a.state,
-        active: a.stats.active,
-        completed: a.stats.completed,
-        failed: a.stats.failed + a.stats.timedOut,
-      }));
+    const list: Array<{
+      id: string;
+      name: string;
+      color: string;
+      state: string;
+      active: number;
+      completed: number;
+      failed: number;
+    }> = agents.map((a) => ({
+      id: a.id,
+      name: a.name,
+      color: a.color,
+      state: a.state,
+      active: a.stats.active,
+      completed: a.stats.completed,
+      failed: a.stats.failed + a.stats.timedOut,
+    }));
     if (hasUserEdge) {
       list.unshift({
         id: "user",
         name: "Terminal / User",
-        color: "#94a3b8",
+        color: "#9E9587",
         state: "idle",
         active: 0,
         completed: 0,
@@ -69,7 +76,6 @@ export const DelegationGraph: React.FC<DelegationGraphProps> = ({
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const taskById = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
 
-  // Group multi-edges between same pair to offset curves cleanly
   const edgeOffsets = useMemo(() => {
     const counts = new Map<string, number>();
     return visibleEdges.map((edge) => {
@@ -85,7 +91,7 @@ export const DelegationGraph: React.FC<DelegationGraphProps> = ({
       <div className="graph-wrap">
         <div className="filter-bar" style={{ marginBottom: 0 }}>
           <div>
-            <strong style={{ fontSize: 14 }}>Cross-AI Delegation Graph</strong>
+            <strong style={{ fontSize: 13.5 }}>Cross-AI Delegation Graph</strong>
             <span style={{ marginLeft: 10, color: "var(--text-muted)" }}>
               Click any edge to inspect the brief, touched files, or error logs
             </span>
@@ -93,14 +99,14 @@ export const DelegationGraph: React.FC<DelegationGraphProps> = ({
           <div style={{ display: "flex", gap: 8 }}>
             <button
               type="button"
-              className={`btn ${!activeOnly ? "btn-primary" : ""}`}
+              className={`btn ${!activeOnly ? "btn-amber" : ""}`}
               onClick={() => setActiveOnly(false)}
             >
               All Recent ({edges.length})
             </button>
             <button
               type="button"
-              className={`btn ${activeOnly ? "btn-primary" : ""}`}
+              className={`btn ${activeOnly ? "btn-amber" : ""}`}
               onClick={() => setActiveOnly(true)}
             >
               Active Only ({edges.filter((e) => e.status === "running").length})
@@ -112,13 +118,13 @@ export const DelegationGraph: React.FC<DelegationGraphProps> = ({
           <svg viewBox="0 0 920 480" style={{ width: "100%", height: "auto", display: "block" }}>
             <defs>
               <marker id="arrow-run" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#D99B38" />
               </marker>
               <marker id="arrow-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="#22c55e" />
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#5BA36C" />
               </marker>
               <marker id="arrow-err" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444" />
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#D94B43" />
               </marker>
             </defs>
 
@@ -135,7 +141,6 @@ export const DelegationGraph: React.FC<DelegationGraphProps> = ({
               const ny = dx / len;
               const curve = (offsetIdx % 2 === 0 ? 1 : -1) * (24 + Math.floor(offsetIdx / 2) * 28);
 
-              // Trim start/end outside node box
               const pad = 42;
               const x1 = from.x + (dx / len) * pad;
               const y1 = from.y + (dy / len) * (pad * 0.65);
@@ -146,7 +151,7 @@ export const DelegationGraph: React.FC<DelegationGraphProps> = ({
 
               const isRunning = edge.status === "running";
               const isOk = edge.status === "completed";
-              const stroke = isRunning ? "#38bdf8" : isOk ? "#22c55e" : "#ef4444";
+              const stroke = isRunning ? "#D99B38" : isOk ? "#5BA36C" : "#D94B43";
               const marker = isRunning ? "url(#arrow-run)" : isOk ? "url(#arrow-ok)" : "url(#arrow-err)";
               const selected = selectedTaskId === edge.taskId;
               const task = taskById.get(edge.taskId);
@@ -162,30 +167,30 @@ export const DelegationGraph: React.FC<DelegationGraphProps> = ({
                     d={`M ${x1} ${y1} Q ${mx} ${my} ${x2} ${y2}`}
                     fill="none"
                     stroke={stroke}
-                    strokeOpacity={selected ? 1 : isRunning ? 0.95 : 0.55}
+                    strokeOpacity={selected ? 1 : isRunning ? 0.95 : 0.6}
                     strokeWidth={selected ? 3.5 : isRunning ? 2.5 : 1.75}
                     className={isRunning ? "edge-running" : undefined}
                     markerEnd={marker}
                   />
                   <g transform={`translate(${(x1 + 2 * mx + x2) / 4}, ${(y1 + 2 * my + y2) / 4})`}>
                     <rect
-                      x={-48}
+                      x={-52}
                       y={-10}
-                      width={96}
+                      width={104}
                       height={20}
-                      rx={5}
-                      fill={selected ? "#1e293b" : "#0b0f17"}
+                      rx={3}
+                      fill={selected ? "#2E2B26" : "#1C1B18"}
                       stroke={stroke}
                       strokeWidth={selected ? 1.5 : 1}
                     />
                     <text
                       textAnchor="middle"
                       dominantBaseline="central"
-                      fill="#e2e8f0"
+                      fill="#F5EFE6"
                       fontSize="10"
                       fontFamily="ui-monospace, monospace"
                     >
-                      {label.length > 16 ? `${label.slice(0, 14)}..` : label}
+                      {label.length > 17 ? `${label.slice(0, 15)}..` : label}
                     </text>
                   </g>
                 </g>
@@ -195,11 +200,11 @@ export const DelegationGraph: React.FC<DelegationGraphProps> = ({
             {nodes.map((node) => {
               const stroke =
                 node.state === "error"
-                  ? "#ef4444"
+                  ? "#D94B43"
                   : node.state === "delegating"
-                    ? "#a855f7"
+                    ? "#D99B38"
                     : node.state === "working" || node.state === "reading"
-                      ? "#38bdf8"
+                      ? "#E87A35"
                       : node.color;
               return (
                 <g
@@ -213,20 +218,20 @@ export const DelegationGraph: React.FC<DelegationGraphProps> = ({
                     y={-28}
                     width={136}
                     height={56}
-                    rx={10}
-                    fill="#151d2e"
+                    rx={5}
+                    fill="#25231F"
                     stroke={stroke}
                     strokeWidth={2}
                   />
                   <circle cx={-50} cy={-8} r={5} fill={node.color} />
-                  <text x={-38} y={-4} fill="#f8fafc" fontSize="12" fontWeight="700">
+                  <text x={-38} y={-4} fill="#F5EFE6" fontSize="12" fontWeight="700">
                     {node.name}
                   </text>
                   <text
                     x={0}
                     y={14}
                     textAnchor="middle"
-                    fill="#94a3b8"
+                    fill="#9E9587"
                     fontSize="10"
                     fontFamily="ui-monospace, monospace"
                   >
@@ -239,9 +244,9 @@ export const DelegationGraph: React.FC<DelegationGraphProps> = ({
         </div>
 
         {visibleEdges.length === 0 && (
-          <div className="card" style={{ color: "var(--text-muted)" }}>
-            No delegation edges recorded yet. Run any <code>*-delegate</code> skill or enable{" "}
-            <strong>Demo Mode</strong> to visualize live parent → worker handoffs.
+          <div className="mono-box" style={{ color: "var(--text-muted)" }}>
+            No delegation edges recorded yet. Run any *-delegate skill or enable Demo Mode to
+            visualize live parent → worker handoffs.
           </div>
         )}
       </div>

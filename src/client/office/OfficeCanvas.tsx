@@ -57,7 +57,7 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
         const cw = canvas.width;
         const ch = canvas.height;
         ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.fillStyle = "#0a0e16";
+        ctx.fillStyle = "#1C1B18";
         ctx.fillRect(0, 0, cw, ch);
 
         const scale = Math.min(cw / SCENE_W, ch / SCENE_H);
@@ -128,22 +128,20 @@ export const OfficeCanvas: React.FC<OfficeCanvasProps> = ({
         onMouseLeave={() => setHoveredAgentId(null)}
         onClick={handleClick}
       />
-      <div className="canvas-legend">
-        <span className="legend-item">
-          <span className="dot dot-blue" /> Coding / Shell
+      <div className="studio-key">
+        <span className="key-item">
+          <span className="led led-amber" /> Working
         </span>
-        <span className="legend-item">
-          <span className="dot dot-amber" /> Reading
+        <span className="key-item">
+          <span className="led led-ochre" /> Handoff
         </span>
-        <span className="legend-item">
-          <span className="dot dot-purple" /> Delegating
+        <span className="key-item">
+          <span className="led led-olive" /> Ready
         </span>
-        <span className="legend-item">
-          <span className="dot dot-red" /> Error / Timeout
+        <span className="key-item">
+          <span className="led led-vermilion" /> Failed
         </span>
-        <span className="legend-item">
-          <span className="dot dot-muted" /> Lounge = Idle
-        </span>
+        <span className="key-note">· Break Nook = Idle</span>
       </div>
     </div>
   );
