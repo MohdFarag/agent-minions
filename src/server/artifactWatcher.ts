@@ -1,4 +1,13 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { ChatTurn, TaskActivity, TaskStatus, TokenUsage } from "../shared/types.js";
@@ -32,13 +41,41 @@ const KNOWN_ORCHESTRATORS = new Set(["kiro", "claude", "codex", "agy", "opencode
 const AGY_GLOG_NOISE_RE =
   /^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+(resolver\.go|server\.go|cache\.go|store_client\.go|manager\.go|auth_store\.go|defaults\.go|model_configs\.go|errorreport\.go|workflow_python\.go|work_efficiently_override\.go|main\.go):/;
 
-function safeReadText(filePath: string, maxBytes = 64 * 1024): string | null {
+/**
+ * Reads at most maxBytes of a file without loading the rest: the end of the file by default
+ * (logs), or the start with from: "head" (briefs, whose first lines are the summary).
+ */
+function safeReadText(
+  filePath: string,
+  maxBytes = 64 * 1024,
+  from: "head" | "tail" = "tail",
+): string | null {
+  let fd: number | null = null;
   try {
     if (!existsSync(filePath)) return null;
-    const raw = readFileSync(filePath, "utf8");
-    return raw.length > maxBytes ? raw.slice(-maxBytes) : raw;
+    const size = statSync(filePath).size;
+    if (size <= maxBytes) return readFileSync(filePath, "utf8");
+    fd = openSync(filePath, "r");
+    const buf = Buffer.alloc(maxBytes);
+    const position = from === "head" ? 0 : size - maxBytes;
+    const read = readSync(fd, buf, 0, maxBytes, position);
+    let text = buf.subarray(0, read).toString("utf8");
+    if (from === "tail") {
+      // Drop the partial first line (and any split UTF-8 character) left by the cut.
+      const nl = text.indexOf("\n");
+      if (nl >= 0) text = text.slice(nl + 1);
+    }
+    return text;
   } catch {
     return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
   }
 }
 
@@ -440,7 +477,7 @@ export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | nu
   }
 
   const dirName = basename(canonicalDir);
-  const briefRaw = safeReadText(join(canonicalDir, "brief.txt"), 16 * 1024);
+  const briefRaw = safeReadText(join(canonicalDir, "brief.txt"), 16 * 1024, "head");
   const eventsRaw =
     safeReadText(join(canonicalDir, "events.jsonl")) ??
     safeReadText(join(canonicalDir, "agy.log")) ??
@@ -642,6 +679,37 @@ export function scanWorkspaceTaskDirs(workspaceDirs: string[]): string[] {
   return Array.from(discovered);
 }
 
+const ARTIFACT_FILES = [
+  "brief.txt",
+  "events.jsonl",
+  "agy.log",
+  "stdout.log",
+  "stderr.txt",
+  "stderr.log",
+  "result.json",
+  "final.txt",
+];
+const parseCache = new Map<string, { sig: string; parsed: ParsedRelayArtifact | null }>();
+
+/** Skips re-parsing a run directory whose files have not changed since the last scan. */
+function parseRelayArtifactDirCached(dir: string): ParsedRelayArtifact | null {
+  const parts: string[] = [];
+  for (const name of ARTIFACT_FILES) {
+    try {
+      const st = statSync(join(dir, name));
+      parts.push(`${name}:${st.size}:${st.mtimeMs}`);
+    } catch {
+      parts.push(`${name}:-`);
+    }
+  }
+  const sig = parts.join("|");
+  const cached = parseCache.get(dir);
+  if (cached && cached.sig === sig) return cached.parsed;
+  const parsed = parseRelayArtifactDir(dir);
+  parseCache.set(dir, { sig, parsed });
+  return parsed;
+}
+
 export function scanRelayArtifacts(
   baseTmpDir: string = tmpdir(),
   extraDirs: string[] = [],
@@ -697,10 +765,14 @@ export function scanRelayArtifacts(
     } catch {
       continue;
     }
-    const parsed = parseRelayArtifactDir(dir);
+    const parsed = parseRelayArtifactDirCached(dir);
     if (parsed) {
       results.push(parsed);
     }
+  }
+
+  for (const key of parseCache.keys()) {
+    if (!dirs.has(key)) parseCache.delete(key);
   }
 
   results.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));

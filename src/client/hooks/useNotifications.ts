@@ -93,8 +93,10 @@ export function useNotifications() {
     if (!s.enabled) return;
 
     const isTest = alert.taskId === "test-notification";
+    const alertTaskIds = [alert.taskId, ...(alert.relatedTaskIds ?? [])];
     const isWatched =
-      s.watchedTaskIds.includes(alert.taskId) || s.watchedAgents.includes(alert.agentId);
+      alertTaskIds.some((id) => s.watchedTaskIds.includes(id)) ||
+      s.watchedAgents.includes(alert.agentId);
     const isFailure = alert.status !== "completed";
 
     const shouldNotify =

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { extname, join, normalize } from "node:path";
+import { extname, join, normalize, resolve, sep } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { AgentQuota, NotificationAlert } from "../shared/types.js";
 import type { DemoSimulator } from "./demoSimulator.js";
@@ -25,14 +25,46 @@ function sendJson(res: ServerResponse, statusCode: number, data: unknown): void 
   res.end(body);
 }
 
+class HttpError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+/**
+ * Browsers always send Origin on cross-site POSTs. Allow requests with no Origin
+ * (CLI hooks, curl), same-host origins, and loopback origins (e.g. the Vite dev server);
+ * reject everything else so arbitrary web pages cannot drive the API.
+ */
+function isAllowedOrigin(req: IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const o = new URL(origin);
+    if (LOOPBACK_HOSTS.has(o.hostname)) return true;
+    return Boolean(req.headers.host) && o.host === req.headers.host;
+  } catch {
+    return false;
+  }
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const contentType = String(req.headers["content-type"] || "").toLowerCase();
+  if (!contentType.startsWith("application/json")) {
+    throw new HttpError(415, "Content-Type must be application/json");
+  }
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > 1024 * 512) {
-      throw new Error("Payload too large");
+      throw new HttpError(413, "Payload too large");
     }
     chunks.push(buf);
   }
@@ -40,7 +72,7 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   if (!raw) return {};
   const parsed = JSON.parse(raw);
   if (!parsed || typeof parsed !== "object") {
-    throw new Error("Expected JSON object");
+    throw new HttpError(400, "Expected JSON object");
   }
   return parsed as Record<string, unknown>;
 }
@@ -88,9 +120,10 @@ export async function startHttpServer(options: {
     const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
     const pathname = url.pathname;
 
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    if (pathname.startsWith("/api/") && !isAllowedOrigin(req)) {
+      sendJson(res, 403, { error: "Cross-origin requests are not allowed" });
+      return;
+    }
     if (req.method === "OPTIONS") {
       res.writeHead(204);
       res.end();
@@ -109,7 +142,11 @@ export async function startHttpServer(options: {
       }
 
       if (req.method === "POST" && pathname === "/api/fleet/refresh") {
-        await onRefreshFleet();
+        try {
+          await onRefreshFleet();
+        } catch (err) {
+          throw new HttpError(500, err instanceof Error ? err.message : "Fleet refresh failed");
+        }
         sendJson(res, 200, store.getSnapshot());
         return;
       }
@@ -183,10 +220,21 @@ export async function startHttpServer(options: {
       }
 
       if (clientDistDir && existsSync(clientDistDir)) {
-        const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+        let decoded = pathname;
+        try {
+          decoded = decodeURIComponent(pathname);
+        } catch {
+          // keep raw pathname if it is not valid percent-encoding
+        }
+        const rel = decoded === "/" ? "index.html" : decoded.replace(/^\/+/, "");
         const safeRel = normalize(rel).replace(/^(\.\.(\/|\\|$))+/, "");
         let target = join(clientDistDir, safeRel);
-        if (!existsSync(target) || statSync(target).isDirectory()) {
+        const root = resolve(clientDistDir);
+        if (
+          !resolve(target).startsWith(root + sep) ||
+          !existsSync(target) ||
+          statSync(target).isDirectory()
+        ) {
           target = join(clientDistDir, "index.html");
         }
         if (existsSync(target)) {
@@ -203,11 +251,16 @@ export async function startHttpServer(options: {
       res.end("Agent Minions API server running. Build frontend with `npm run build` or run `npm run dev`.");
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Bad request";
-      sendJson(res, 400, { error: message });
+      const status = err instanceof HttpError ? err.statusCode : err instanceof SyntaxError ? 400 : 500;
+      sendJson(res, status, { error: message });
     }
   });
 
-  const wss = new WebSocketServer({ server, path: "/ws" });
+  const wss = new WebSocketServer({
+    server,
+    path: "/ws",
+    verifyClient: ({ req }: { req: IncomingMessage }) => isAllowedOrigin(req),
+  });
   const clients = new Set<WebSocket>();
 
   wss.on("connection", (ws) => {

@@ -81,6 +81,8 @@ export interface NotificationAlert {
   title: string;
   body: string;
   timestamp: string;
+  /** Earlier IDs the same task was shown under (e.g. `relay:<pid>` before its artifact appeared). */
+  relatedTaskIds?: string[];
 }
 
 export interface AgentInfo {

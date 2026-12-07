@@ -95,6 +95,8 @@ Usage:
       const allWorkspaceDirs = Array.from(new Set([...procRes.workspaceDirs, ...staticWatchDirs]));
       const artifacts = scanRelayArtifacts(undefined, extraDirs, undefined, allWorkspaceDirs);
       store.updateProcessesAndArtifacts(procRes, artifacts);
+    } catch (err) {
+      console.error("[agent-minions] scan failed:", err);
     } finally {
       scanning = false;
     }
@@ -103,9 +105,13 @@ Usage:
   await pollNow();
   await refreshQuotas();
 
-  const pollTimer = setInterval(pollNow, 1500);
-  const fleetTimer = setInterval(refreshFleet, 30_000);
-  const quotaTimer = setInterval(refreshQuotas, 60_000);
+  // Timer callbacks must never reject: an unhandled rejection would exit the process.
+  const safely = (label: string, fn: () => Promise<void>) => () => {
+    fn().catch((err) => console.error(`[agent-minions] ${label} failed:`, err));
+  };
+  const pollTimer = setInterval(safely("scan", pollNow), 1500);
+  const fleetTimer = setInterval(safely("fleet refresh", refreshFleet), 30_000);
+  const quotaTimer = setInterval(safely("quota refresh", refreshQuotas), 60_000);
 
   const handle = await startHttpServer({
     store,
