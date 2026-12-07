@@ -1,0 +1,151 @@
+# Agent Minions
+
+A 2D pixel-art virtual office and real-time delegation monitor for multi-AI coding fleets (`Claude Code`, `Codex CLI`, `Antigravity`, `OpenCode`, `Kiro CLI`, `Copilot CLI`, and custom agents).
+
+See at a glance **who is working**, **who delegated what task to whom**, **which lane/model is running**, and **what failed or timed out** — without modifying your existing CLI tools or delegation skills.
+
+---
+
+## Features
+
+- **Zero-Config Local Discovery:** Automatically probes installed AI CLIs, versions, auth status, and reads `~/.config/delegate-skills/config.json` fleet lanes (read-only).
+- **Cross-AI Delegation Tracking:** Watches running `*-delegate/scripts/relay.mjs` processes and walks parent PIDs up the Linux process tree to map exact `Orchestrator → Worker` handoffs (e.g. `Antigravity → Codex [feature]`, `Claude → OpenCode [tests]`).
+- **Non-Invasive Artifact Watcher:** Tails relay temp directories (`delegate-relay/*`, `kiro-delegate-*`) for live briefs, `events.jsonl` tool activity (`reading`, `typing`, `shell`), touched files, exit codes, and failure diagnostics (`failed`, `timeout`, `stalled`).
+- **2D Pixel-Art Virtual Office:**
+  - Each AI CLI gets a dedicated pixel workstation with dual glowing monitors and a desk nameplate.
+  - Active minions sit at their desks typing, reading, or flashing red `!` alerts on failures/timeouts; idle minions stroll down to the break lounge couch and coffee bar.
+  - Live delegations render animated dashed arcs and flying packets between desks.
+- **Delegation Graph & Run History:** Interactive SVG node-edge graph + searchable/filterable run history table with persistent local history (`~/.local/share/agent-minions/history.jsonl`).
+- **Star-Office-Compatible Push API + Demo Mode:** Includes `POST /api/status` (compatible with Star Office UI clients), `POST /api/events` for structured delegation hooks, and a built-in Demo Mode simulator.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Local["Local Machine (Read-Only Watchers)"]
+    CLIs["Installed CLIs + delegate-skills config"]
+    PS["Process Tree Scanner (ps / /proc)"]
+    TMP["Relay Artifacts (/tmp/delegate-relay, kiro-delegate-*)"]
+  end
+
+  subgraph Server["Agent Minions Server (Node + WS :4747)"]
+    FD["fleetDiscovery.ts"]
+    MSC["MonitorStore + history.jsonl"]
+    API["REST + WebSocket (/api/*, /ws)"]
+  end
+
+  subgraph UI["React + Canvas 2D Frontend"]
+    OFF["2D Pixel Office"]
+    GRP["Delegation Graph"]
+    HIS["Run History & Error Inspector"]
+  end
+
+  CLIs --> FD --> MSC
+  PS --> MSC
+  TMP --> MSC
+  API --> MSC
+  MSC --> API --> OFF & GRP & HIS
+```
+
+---
+
+## Quick Start
+
+Requires **Node.js 18+**.
+
+```bash
+git clone https://github.com/MohdFarag/agent-minions.git
+cd agent-minions
+npm install
+npm run build
+npm start
+```
+
+Open **http://127.0.0.1:4747** in your browser.
+
+### Development Mode (Hot Reload)
+
+```bash
+npm run dev
+```
+
+- Backend runs on `http://127.0.0.1:4747`
+- Vite frontend runs on `http://127.0.0.1:5173` (proxying `/api` and `/ws`)
+
+### CLI Options
+
+```bash
+npm start -- --port 4747 --host 127.0.0.1 --demo
+```
+
+- `--port <number>`: Port to listen on (default: `4747`, or `PORT` env var)
+- `--host <addr>`: Host to bind (default: `127.0.0.1`)
+- `--demo`: Start with Demo Mode enabled to preview simulated multi-AI delegations
+- `--data-dir <path>`: Custom directory for `history.jsonl` (default: `~/.local/share/agent-minions`)
+
+---
+
+## Optional Push API & Hook Integration
+
+Agent Minions works automatically for `delegate-skills` relays and local CLI processes. You can also push custom states from any script or hook:
+
+### 1. Star-Office-Compatible Status Endpoint (`POST /api/status`)
+
+```bash
+curl -X POST http://127.0.0.1:4747/api/status \
+  -H 'Content-Type: application/json' \
+  -d '{"agent":"claude","state":"writing","detail":"Refactoring auth middleware"}'
+```
+
+Supported states: `idle`, `writing`, `working`, `researching`, `reading`, `executing`, `delegating`, `syncing`, `waiting_input`, `error`.
+
+### 2. Structured Delegation Events (`POST /api/events`)
+
+```bash
+node integrations/send-event.mjs \
+  --type dispatch_start \
+  --from agy \
+  --agent codex \
+  --lane feature \
+  --brief "Implement webhook verification"
+```
+
+### 3. Claude Code Hook Example (`integrations/claude-hook.mjs`)
+
+Add to `~/.claude/settings.json` (fire-and-forget with 250ms timeout, never blocks Claude):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [{ "type": "command", "command": "node /path/to/agent-minions/integrations/claude-hook.mjs" }]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [{ "type": "command", "command": "node /path/to/agent-minions/integrations/claude-hook.mjs" }]
+      }
+    ]
+  }
+}
+```
+
+---
+
+## Open-Source Inspiration
+
+This project was inspired by the awesome open-source 2D AI office dashboards:
+
+- **[Pixel Agents](https://github.com/pixel-agents-hq/pixel-agents)** — pioneered turning AI coding agent transcripts into animated pixel characters at office desks.
+- **[Star Office UI](https://github.com/ringhyacinth/Star-Office-UI)** — popularized lightweight state-driven pixel office dashboards (`POST /api/status` compatibility).
+
+Agent Minions extends those ideas specifically for **multi-CLI fleets** and **cross-AI delegation debugging**.
+
+---
+
+## License
+
+MIT © 2026 [MohdFarag](https://github.com/MohdFarag)

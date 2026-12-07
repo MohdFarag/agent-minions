@@ -1,0 +1,110 @@
+import { existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { scanRelayArtifacts } from "./artifactWatcher.js";
+import { DemoSimulator } from "./demoSimulator.js";
+import { discoverFleet } from "./fleetDiscovery.js";
+import { startHttpServer } from "./httpServer.js";
+import { scanProcesses } from "./processScanner.js";
+import { MonitorStore } from "./store.js";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+
+function resolveClientDistDir(): string | undefined {
+  const candidates = [
+    resolve(__dirname, "..", "client"),
+    resolve(__dirname, "..", "..", "dist", "client"),
+  ];
+  return candidates.find((p) => existsSync(join(p, "index.html")));
+}
+
+async function main(): Promise<void> {
+  const { values } = parseArgs({
+    options: {
+      port: { type: "string" },
+      host: { type: "string" },
+      demo: { type: "boolean", default: false },
+      "data-dir": { type: "string" },
+      cwd: { type: "string" },
+      help: { type: "boolean", short: "h" },
+    },
+    allowPositionals: true,
+  });
+
+  if (values.help) {
+    console.log(`Agent Minions — 2D pixel-art virtual office & AI delegation monitor
+
+Usage:
+  agent-minions [--port 4747] [--host 127.0.0.1] [--demo] [--data-dir PATH]
+`);
+    return;
+  }
+
+  const port = Number(values.port ?? process.env.PORT ?? 4747);
+  const host = values.host ?? process.env.HOST ?? "127.0.0.1";
+  const workCwd = values.cwd || process.cwd();
+
+  const store = new MonitorStore({
+    dataDir: values["data-dir"],
+    demoMode: Boolean(values.demo),
+  });
+  const demo = new DemoSimulator(store);
+
+  const refreshFleet = async () => {
+    const { agents, lanes } = await discoverFleet(workCwd);
+    store.setFleet(agents, lanes);
+  };
+
+  await refreshFleet();
+  if (values.demo) {
+    demo.start();
+  }
+
+  let scanning = false;
+  const pollNow = async () => {
+    if (scanning) return;
+    scanning = true;
+    try {
+      const procRes = await scanProcesses();
+      const extraDirs = procRes.relays
+        .map((r) => r.outDir)
+        .filter((d): d is string => Boolean(d));
+      const artifacts = scanRelayArtifacts(undefined, extraDirs);
+      store.updateProcessesAndArtifacts(procRes, artifacts);
+    } finally {
+      scanning = false;
+    }
+  };
+
+  await pollNow();
+  const pollTimer = setInterval(pollNow, 1500);
+  const fleetTimer = setInterval(refreshFleet, 30_000);
+
+  const handle = await startHttpServer({
+    store,
+    demo,
+    onRefreshFleet: refreshFleet,
+    clientDistDir: resolveClientDistDir(),
+    host,
+    port,
+  });
+
+  console.log(`Agent Minions listening on http://${host}:${handle.port}`);
+
+  const shutdown = async () => {
+    clearInterval(pollTimer);
+    clearInterval(fleetTimer);
+    demo.stop();
+    await handle.close();
+    process.exit(0);
+  };
+
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+main().catch((err) => {
+  console.error("Fatal error starting Agent Minions:", err);
+  process.exit(1);
+});

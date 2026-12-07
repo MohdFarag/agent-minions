@@ -1,0 +1,210 @@
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { extname, join, normalize } from "node:path";
+import { WebSocketServer, type WebSocket } from "ws";
+import type { DemoSimulator } from "./demoSimulator.js";
+import type { MonitorStore, StarStatusPayload, StructuredEventPayload } from "./store.js";
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+};
+
+function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
+  const body = JSON.stringify(data);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  res.end(body);
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > 1024 * 512) {
+      throw new Error("Payload too large");
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Expected JSON object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+export interface ServerHandle {
+  server: Server;
+  wss: WebSocketServer;
+  port: number;
+  close: () => Promise<void>;
+}
+
+export async function startHttpServer(options: {
+  store: MonitorStore;
+  demo: DemoSimulator;
+  onRefreshFleet: () => Promise<void>;
+  clientDistDir?: string;
+  host?: string;
+  port?: number;
+}): Promise<ServerHandle> {
+  const { store, demo, onRefreshFleet, clientDistDir } = options;
+  const host = options.host || "127.0.0.1";
+  const requestedPort = options.port ?? 4747;
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    const pathname = url.pathname;
+
+    // Basic CORS for local tools & hooks
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    if (req.method === "OPTIONS") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    try {
+      if (req.method === "GET" && pathname === "/api/health") {
+        sendJson(res, 200, { ok: true, demoMode: store.isDemoMode() });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/snapshot") {
+        sendJson(res, 200, store.getSnapshot());
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/fleet/refresh") {
+        await onRefreshFleet();
+        sendJson(res, 200, store.getSnapshot());
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/status") {
+        const body = await readJsonBody(req);
+        if (typeof body.state !== "string") {
+          sendJson(res, 400, { error: "Missing required field: state" });
+          return;
+        }
+        const result = store.applyStarStatus(body as unknown as StarStatusPayload);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/events") {
+        const body = await readJsonBody(req);
+        if (typeof body.type !== "string" || typeof body.agentId !== "string") {
+          sendJson(res, 400, { error: "Missing required fields: type, agentId" });
+          return;
+        }
+        const task = store.applyStructuredEvent(body as unknown as StructuredEventPayload);
+        sendJson(res, 200, { ok: true, task });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/demo/toggle") {
+        const body = await readJsonBody(req);
+        const next = typeof body.enabled === "boolean" ? body.enabled : !store.isDemoMode();
+        store.setDemoMode(next);
+        if (next) demo.start();
+        else demo.stop();
+        sendJson(res, 200, { demoMode: store.isDemoMode(), snapshot: store.getSnapshot() });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/demo/trigger") {
+        const body = await readJsonBody(req);
+        const scenario =
+          body.scenario === "failure" || body.scenario === "chain" ? body.scenario : "success";
+        demo.triggerScenario(scenario);
+        sendJson(res, 200, { ok: true, snapshot: store.getSnapshot() });
+        return;
+      }
+
+      if (pathname.startsWith("/api/")) {
+        sendJson(res, 404, { error: "Not found" });
+        return;
+      }
+
+      // Static frontend serving (production build)
+      if (clientDistDir && existsSync(clientDistDir)) {
+        const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+        const safeRel = normalize(rel).replace(/^(\.\.(\/|\\|$))+/, "");
+        let target = join(clientDistDir, safeRel);
+        if (!existsSync(target) || statSync(target).isDirectory()) {
+          target = join(clientDistDir, "index.html");
+        }
+        if (existsSync(target)) {
+          const ext = extname(target);
+          res.writeHead(200, {
+            "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
+          });
+          res.end(readFileSync(target));
+          return;
+        }
+      }
+
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Agent Minions API server running. Build frontend with `npm run build` or run `npm run dev`.");
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Bad request";
+      sendJson(res, 400, { error: message });
+    }
+  });
+
+  const wss = new WebSocketServer({ server, path: "/ws" });
+  const clients = new Set<WebSocket>();
+
+  wss.on("connection", (ws) => {
+    clients.add(ws);
+    ws.send(JSON.stringify({ type: "snapshot", payload: store.getSnapshot() }));
+    ws.on("close", () => clients.delete(ws));
+    ws.on("error", () => clients.delete(ws));
+  });
+
+  const onUpdate = (snapshot: ReturnType<MonitorStore["getSnapshot"]>) => {
+    const msg = JSON.stringify({ type: "snapshot", payload: snapshot });
+    for (const ws of clients) {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(msg);
+      }
+    }
+  };
+  store.on("update", onUpdate);
+
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once("error", rejectListen);
+    server.listen(requestedPort, host, () => {
+      server.removeListener("error", rejectListen);
+      resolveListen();
+    });
+  });
+
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : requestedPort;
+
+  const close = async () => {
+    store.removeListener("update", onUpdate);
+    for (const ws of clients) {
+      ws.close();
+    }
+    await new Promise<void>((resolveClose) => wss.close(() => resolveClose()));
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+  };
+
+  return { server, wss, port, close };
+}

@@ -1,0 +1,835 @@
+import { EventEmitter } from "node:events";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+import type {
+  AgentInfo,
+  AgentState,
+  DelegationEdge,
+  DelegationTask,
+  FleetLane,
+  MonitorEvent,
+  MonitorSnapshot,
+  TaskActivity,
+  TaskStatus,
+} from "../shared/types.js";
+import type { ParsedRelayArtifact } from "./artifactWatcher.js";
+import type { DetectedRelay, DetectedStandalone, ProcessScanResult } from "./processScanner.js";
+
+const MAX_HISTORY_TASKS = 150;
+const MAX_EVENTS = 120;
+const ERROR_ALERT_WINDOW_MS = 90_000;
+
+export interface StarStatusPayload {
+  agent?: string;
+  state: string;
+  detail?: string;
+  task?: string;
+  workdir?: string;
+}
+
+export interface StructuredEventPayload {
+  type: "dispatch_start" | "dispatch_progress" | "dispatch_end" | "agent_state";
+  taskId?: string;
+  agentId: string;
+  parentAgentId?: string | null;
+  lane?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  workdir?: string | null;
+  brief?: string | null;
+  activity?: TaskActivity;
+  status?: TaskStatus;
+  exitCode?: number | null;
+  touchedFiles?: string[];
+  finalMessage?: string | null;
+  errorMessage?: string | null;
+  logLine?: string | null;
+  state?: AgentState;
+  detail?: string;
+}
+
+interface ApiAgentOverride {
+  state: AgentState;
+  activity: TaskActivity;
+  statusText: string;
+  updatedAt: number;
+  expiresAt: number;
+}
+
+export class MonitorStore extends EventEmitter {
+  private readonly startedAt = new Date().toISOString();
+  private readonly dataDir: string;
+  private readonly historyPath: string;
+
+  private demoMode = false;
+  private fleetAgents: AgentInfo[] = [];
+  private lanes: FleetLane[] = [];
+
+  private processResult: ProcessScanResult = { relays: [], standalone: [] };
+  private artifacts: ParsedRelayArtifact[] = [];
+
+  private persistedTasks = new Map<string, DelegationTask>();
+  private apiTasks = new Map<string, DelegationTask>();
+  private demoTasks = new Map<string, DelegationTask>();
+  private apiAgentOverrides = new Map<string, ApiAgentOverride>();
+
+  private events: MonitorEvent[] = [];
+  private lastRelayKeys = new Set<string>();
+  private lastPersistedIds = new Set<string>();
+  private emitTimer: NodeJS.Timeout | null = null;
+
+  constructor(options: { dataDir?: string; demoMode?: boolean } = {}) {
+    super();
+    this.dataDir =
+      options.dataDir ||
+      process.env.AGENT_MINIONS_DATA_DIR ||
+      join(homedir(), ".local", "share", "agent-minions");
+    this.historyPath = join(this.dataDir, "history.jsonl");
+    this.demoMode = Boolean(options.demoMode);
+    this.loadHistory();
+  }
+
+  private ensureDataDir(): void {
+    if (!existsSync(this.dataDir)) {
+      mkdirSync(this.dataDir, { recursive: true });
+    }
+  }
+
+  private loadHistory(): void {
+    if (!existsSync(this.historyPath)) return;
+    try {
+      const lines = readFileSync(this.historyPath, "utf8")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const recent = lines.slice(-MAX_HISTORY_TASKS);
+      for (const line of recent) {
+        try {
+          const task = JSON.parse(line) as DelegationTask;
+          if (task && task.id && task.agentId) {
+            this.persistedTasks.set(task.id, task);
+            this.lastPersistedIds.add(task.id);
+          }
+        } catch {
+          // ignore malformed line
+        }
+      }
+    } catch {
+      // ignore unreadable history
+    }
+  }
+
+  private persistTask(task: DelegationTask): void {
+    if (task.source === "demo") return;
+    if (task.status === "running") return;
+    if (this.lastPersistedIds.has(task.id)) return;
+    this.lastPersistedIds.add(task.id);
+    this.persistedTasks.set(task.id, task);
+    this.trimTaskMap(this.persistedTasks, MAX_HISTORY_TASKS);
+
+    try {
+      this.ensureDataDir();
+      appendFileSync(this.historyPath, `${JSON.stringify(task)}\n`, "utf8");
+    } catch {
+      // non-fatal
+    }
+  }
+
+  private trimTaskMap(map: Map<string, DelegationTask>, limit: number): void {
+    if (map.size <= limit) return;
+    const sorted = Array.from(map.values()).sort(
+      (a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt),
+    );
+    map.clear();
+    for (const item of sorted.slice(0, limit)) {
+      map.set(item.id, item);
+    }
+  }
+
+  public pushEvent(event: Omit<MonitorEvent, "id" | "timestamp"> & { timestamp?: string }): void {
+    const entry: MonitorEvent = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      timestamp: event.timestamp || new Date().toISOString(),
+      type: event.type,
+      agentId: event.agentId,
+      parentAgentId: event.parentAgentId ?? null,
+      taskId: event.taskId ?? null,
+      message: event.message,
+      level: event.level,
+    };
+    this.events.unshift(entry);
+    if (this.events.length > MAX_EVENTS) {
+      this.events.length = MAX_EVENTS;
+    }
+  }
+
+  private scheduleEmit(): void {
+    if (this.emitTimer) return;
+    this.emitTimer = setTimeout(() => {
+      this.emitTimer = null;
+      this.emit("update", this.getSnapshot());
+    }, 60);
+  }
+
+  public emitNow(): void {
+    if (this.emitTimer) {
+      clearTimeout(this.emitTimer);
+      this.emitTimer = null;
+    }
+    this.emit("update", this.getSnapshot());
+  }
+
+  public isDemoMode(): boolean {
+    return this.demoMode;
+  }
+
+  public setDemoMode(enabled: boolean): void {
+    if (this.demoMode === enabled) return;
+    this.demoMode = enabled;
+    if (!enabled) {
+      this.demoTasks.clear();
+      this.events = this.events.filter((e) => !e.type.startsWith("demo_"));
+      this.pushEvent({
+        type: "mode_change",
+        agentId: "system",
+        message: "Demo mode disabled — showing live fleet only",
+        level: "info",
+      });
+    } else {
+      this.pushEvent({
+        type: "demo_mode",
+        agentId: "system",
+        message: "Demo mode enabled — simulating multi-AI delegations",
+        level: "info",
+      });
+    }
+    this.emitNow();
+  }
+
+  public setFleet(agents: AgentInfo[], lanes: FleetLane[]): void {
+    this.fleetAgents = agents;
+    this.lanes = lanes;
+    this.scheduleEmit();
+  }
+
+  public updateProcessesAndArtifacts(
+    processResult: ProcessScanResult,
+    artifacts: ParsedRelayArtifact[],
+  ): void {
+    this.processResult = processResult;
+    this.artifacts = artifacts;
+
+    const currentRelayKeys = new Set<string>();
+    for (const relay of processResult.relays) {
+      const key = `relay:${relay.pid}:${relay.agentId}`;
+      currentRelayKeys.add(key);
+      if (!this.lastRelayKeys.has(key)) {
+        const from = relay.parentAgentId || "user";
+        this.pushEvent({
+          type: "delegation_started",
+          agentId: relay.agentId,
+          parentAgentId: relay.parentAgentId,
+          taskId: key,
+          message: `${from} delegated ${relay.lane ? `[${relay.lane}] ` : ""}to ${relay.agentId}`,
+          level: "info",
+        });
+      }
+    }
+    this.lastRelayKeys = currentRelayKeys;
+
+    // Persist any completed/failed artifact runs
+    for (const art of artifacts) {
+      if (art.status === "running" || !art.agentId) continue;
+      const id = `artifact:${art.artifactDir}`;
+      const isNew = !this.lastPersistedIds.has(id);
+      const matchedRelay = this.findMatchingRelayForArtifact(art);
+      const task = this.artifactToTask(id, art, matchedRelay);
+      this.persistTask(task);
+      if (isNew) {
+        const ok = task.status === "completed";
+        this.pushEvent({
+          type: ok ? "task_completed" : "task_failed",
+          agentId: task.agentId,
+          parentAgentId: task.parentAgentId,
+          taskId: task.id,
+          message: ok
+            ? `${task.agentId} finished ${task.lane ? `[${task.lane}] ` : ""}task`
+            : `${task.agentId} ${task.status}: ${task.errorMessage || task.briefSummary}`,
+          level: ok ? "success" : "error",
+        });
+      }
+    }
+
+    this.scheduleEmit();
+  }
+
+  public applyStarStatus(payload: StarStatusPayload): { ok: true; agentId: string } {
+    const agentId = (payload.agent || "claude").toLowerCase();
+    const rawState = (payload.state || "idle").toLowerCase();
+
+    let state: AgentState = "idle";
+    let activity: TaskActivity = "idle";
+    if (rawState === "writing" || rawState === "working" || rawState === "syncing") {
+      state = "working";
+      activity = "typing";
+    } else if (rawState === "researching" || rawState === "reading") {
+      state = "reading";
+      activity = "reading";
+    } else if (rawState === "executing") {
+      state = "working";
+      activity = "shell";
+    } else if (rawState === "delegating") {
+      state = "delegating";
+      activity = "thinking";
+    } else if (rawState === "error") {
+      state = "error";
+      activity = "idle";
+    } else if (rawState === "waiting_input" || rawState === "waiting") {
+      state = "waiting_input";
+      activity = "waiting";
+    }
+
+    const detail = payload.detail || payload.task || `State: ${rawState}`;
+    const now = Date.now();
+    this.apiAgentOverrides.set(agentId, {
+      state,
+      activity,
+      statusText: detail,
+      updatedAt: now,
+      expiresAt: now + 120_000,
+    });
+
+    if (payload.task && state !== "idle") {
+      const taskId = `api-status:${agentId}`;
+      const existing = this.apiTasks.get(taskId);
+      if (state === "error") {
+        const failedTask: DelegationTask = {
+          ...(existing || this.makeBaseApiTask(taskId, agentId, null, payload.task, payload.workdir ?? null)),
+          status: "failed",
+          activity: "idle",
+          finishedAt: new Date().toISOString(),
+          errorMessage: detail,
+        };
+        this.apiTasks.delete(taskId);
+        this.persistTask({ ...failedTask, id: `api-status:${agentId}:${now}` });
+      } else {
+        this.apiTasks.set(taskId, {
+          ...(existing || this.makeBaseApiTask(taskId, agentId, null, payload.task, payload.workdir ?? null)),
+          status: "running",
+          activity,
+          briefSummary: detail,
+        });
+      }
+    } else if (rawState === "idle") {
+      const taskId = `api-status:${agentId}`;
+      const existing = this.apiTasks.get(taskId);
+      if (existing) {
+        const finished: DelegationTask = {
+          ...existing,
+          id: `api-status:${agentId}:${now}`,
+          status: "completed",
+          activity: "idle",
+          finishedAt: new Date().toISOString(),
+          durationMs: Math.max(0, now - Date.parse(existing.startedAt)),
+        };
+        this.apiTasks.delete(taskId);
+        this.persistTask(finished);
+      }
+    }
+
+    this.pushEvent({
+      type: "status_push",
+      agentId,
+      message: `${agentId} → ${rawState}${payload.detail ? `: ${payload.detail}` : ""}`,
+      level: state === "error" ? "error" : "info",
+    });
+    this.emitNow();
+    return { ok: true, agentId };
+  }
+
+  public applyStructuredEvent(payload: StructuredEventPayload): DelegationTask | null {
+    const agentId = payload.agentId.toLowerCase();
+    const taskId = payload.taskId || `api:${agentId}:${Date.now()}`;
+    const nowIso = new Date().toISOString();
+
+    if (payload.type === "agent_state") {
+      const state = payload.state || "idle";
+      this.apiAgentOverrides.set(agentId, {
+        state,
+        activity: payload.activity || (state === "reading" ? "reading" : state === "working" ? "typing" : "idle"),
+        statusText: payload.detail || state,
+        updatedAt: Date.now(),
+        expiresAt: Date.now() + 120_000,
+      });
+      this.pushEvent({
+        type: "agent_state",
+        agentId,
+        message: `${agentId}: ${payload.detail || state}`,
+        level: state === "error" ? "error" : "info",
+      });
+      this.emitNow();
+      return null;
+    }
+
+    if (payload.type === "dispatch_start") {
+      const task: DelegationTask = {
+        ...this.makeBaseApiTask(
+          taskId,
+          agentId,
+          payload.parentAgentId ?? null,
+          payload.brief || "API delegated task",
+          payload.workdir ?? null,
+        ),
+        lane: payload.lane ?? null,
+        model: payload.model ?? null,
+        effort: payload.effort ?? null,
+        activity: payload.activity || "thinking",
+        recentLogs: payload.logLine ? [payload.logLine] : [],
+      };
+      this.apiTasks.set(taskId, task);
+      this.pushEvent({
+        type: "delegation_started",
+        agentId,
+        parentAgentId: task.parentAgentId,
+        taskId,
+        message: `${task.parentAgentId || "api"} delegated ${task.lane ? `[${task.lane}] ` : ""}to ${agentId}`,
+        level: "info",
+      });
+      this.emitNow();
+      return task;
+    }
+
+    if (payload.type === "dispatch_progress") {
+      const existing = this.apiTasks.get(taskId);
+      if (existing) {
+        if (payload.activity) existing.activity = payload.activity;
+        if (payload.logLine) {
+          existing.recentLogs = [...existing.recentLogs.slice(-24), payload.logLine];
+        }
+        this.emitNow();
+        return existing;
+      }
+      return null;
+    }
+
+    if (payload.type === "dispatch_end") {
+      const existing =
+        this.apiTasks.get(taskId) ||
+        this.makeBaseApiTask(
+          taskId,
+          agentId,
+          payload.parentAgentId ?? null,
+          payload.brief || "API delegated task",
+          payload.workdir ?? null,
+        );
+      const status: TaskStatus = payload.status || "completed";
+      const finished: DelegationTask = {
+        ...existing,
+        status,
+        activity: "idle",
+        finishedAt: nowIso,
+        durationMs: Math.max(0, Date.parse(nowIso) - Date.parse(existing.startedAt)),
+        exitCode: payload.exitCode ?? (status === "completed" ? 0 : 1),
+        touchedFiles: payload.touchedFiles ?? existing.touchedFiles,
+        finalMessage: payload.finalMessage ?? existing.finalMessage,
+        errorMessage: payload.errorMessage ?? existing.errorMessage,
+        recentLogs: payload.logLine
+          ? [...existing.recentLogs.slice(-24), payload.logLine]
+          : existing.recentLogs,
+      };
+      this.apiTasks.delete(taskId);
+      this.persistTask(finished);
+      this.pushEvent({
+        type: status === "completed" ? "task_completed" : "task_failed",
+        agentId,
+        parentAgentId: finished.parentAgentId,
+        taskId,
+        message:
+          status === "completed"
+            ? `${agentId} completed ${finished.lane ? `[${finished.lane}] ` : ""}task`
+            : `${agentId} ${status}: ${finished.errorMessage || finished.briefSummary}`,
+        level: status === "completed" ? "success" : "error",
+      });
+      this.emitNow();
+      return finished;
+    }
+
+    return null;
+  }
+
+  public upsertDemoTask(task: DelegationTask, eventMsg?: { message: string; level: MonitorEvent["level"] }): void {
+    this.demoTasks.set(task.id, task);
+    this.trimTaskMap(this.demoTasks, 40);
+    if (eventMsg) {
+      this.pushEvent({
+        type: `demo_${task.status}`,
+        agentId: task.agentId,
+        parentAgentId: task.parentAgentId,
+        taskId: task.id,
+        message: eventMsg.message,
+        level: eventMsg.level,
+      });
+    }
+    this.scheduleEmit();
+  }
+
+  public getDemoTasks(): DelegationTask[] {
+    return Array.from(this.demoTasks.values());
+  }
+
+  private makeBaseApiTask(
+    id: string,
+    agentId: string,
+    parentAgentId: string | null,
+    brief: string,
+    workdir: string | null,
+  ): DelegationTask {
+    const firstLine = brief.split(/\r?\n/)[0]?.trim() || "API task";
+    return {
+      id,
+      source: "api",
+      parentAgentId,
+      agentId,
+      lane: null,
+      model: null,
+      effort: null,
+      status: "running",
+      activity: "thinking",
+      workdir,
+      repoName: workdir ? basename(workdir) : null,
+      briefSummary: firstLine.length > 110 ? `${firstLine.slice(0, 107)}...` : firstLine,
+      briefFull: brief,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      durationMs: null,
+      exitCode: null,
+      touchedFiles: [],
+      finalMessage: null,
+      errorMessage: null,
+      recentLogs: [],
+      pid: null,
+      artifactDir: null,
+    };
+  }
+
+  private findMatchingArtifactForRelay(relay: DetectedRelay): ParsedRelayArtifact | null {
+    if (relay.outDir) {
+      const exact = this.artifacts.find((a) => a.artifactDir === relay.outDir);
+      if (exact) return exact;
+    }
+    const relayStartMs = Date.now() - relay.elapsedSec * 1000;
+    let best: ParsedRelayArtifact | null = null;
+    let bestDelta = 30_000;
+    for (const art of this.artifacts) {
+      if (art.agentId && art.agentId !== relay.agentId) continue;
+      if (art.workdir && relay.workdir && art.workdir !== relay.workdir) continue;
+      const artStart = Date.parse(art.startedAt);
+      const delta = Math.abs(artStart - relayStartMs);
+      if (delta < bestDelta) {
+        bestDelta = delta;
+        best = art;
+      }
+    }
+    return best;
+  }
+
+  private findMatchingRelayForArtifact(art: ParsedRelayArtifact): DetectedRelay | null {
+    return (
+      this.processResult.relays.find((r) => r.outDir && r.outDir === art.artifactDir) ||
+      null
+    );
+  }
+
+  private artifactToTask(
+    id: string,
+    art: ParsedRelayArtifact,
+    relay: DetectedRelay | null,
+  ): DelegationTask {
+    const workdir = art.workdir ?? relay?.workdir ?? null;
+    return {
+      id,
+      source: "relay",
+      parentAgentId: relay?.parentAgentId ?? null,
+      agentId: art.agentId || relay?.agentId || "unknown",
+      lane: art.lane ?? relay?.lane ?? null,
+      model: art.model ?? relay?.model ?? null,
+      effort: art.effort ?? relay?.effort ?? null,
+      status: art.status,
+      activity: art.activity,
+      workdir,
+      repoName: workdir ? basename(workdir) : null,
+      briefSummary: art.briefSummary,
+      briefFull: art.briefFull,
+      startedAt: art.startedAt,
+      finishedAt: art.finishedAt,
+      durationMs: art.durationMs,
+      exitCode: art.exitCode,
+      touchedFiles: art.touchedFiles,
+      finalMessage: art.finalMessage,
+      errorMessage: art.errorMessage,
+      recentLogs: art.recentLogs,
+      pid: relay?.pid ?? null,
+      artifactDir: art.artifactDir,
+    };
+  }
+
+  private buildTasks(): DelegationTask[] {
+    const tasks = new Map<string, DelegationTask>();
+
+    // 1. Persisted history
+    for (const [id, task] of this.persistedTasks) {
+      tasks.set(id, task);
+    }
+
+    // 2. Active relays (enriched with matching artifact dir)
+    const matchedArtifactDirs = new Set<string>();
+    for (const relay of this.processResult.relays) {
+      const art = this.findMatchingArtifactForRelay(relay);
+      if (art) matchedArtifactDirs.add(art.artifactDir);
+      const id = art ? `artifact:${art.artifactDir}` : `relay:${relay.pid}`;
+      const startedAt =
+        art?.startedAt || new Date(Date.now() - relay.elapsedSec * 1000).toISOString();
+      tasks.set(id, {
+        id,
+        source: "relay",
+        parentAgentId: relay.parentAgentId,
+        agentId: relay.agentId,
+        lane: relay.lane ?? art?.lane ?? null,
+        model: relay.model ?? art?.model ?? null,
+        effort: relay.effort ?? art?.effort ?? null,
+        status: "running",
+        activity: art?.activity || "thinking",
+        workdir: relay.workdir ?? art?.workdir ?? null,
+        repoName: (relay.workdir ?? art?.workdir) ? basename((relay.workdir ?? art?.workdir)!) : null,
+        briefSummary: art?.briefSummary || `Running ${relay.lane || relay.agentId} delegation`,
+        briefFull: art?.briefFull ?? null,
+        startedAt,
+        finishedAt: null,
+        durationMs: relay.elapsedSec * 1000,
+        exitCode: null,
+        touchedFiles: art?.touchedFiles ?? [],
+        finalMessage: null,
+        errorMessage: null,
+        recentLogs: art?.recentLogs ?? [],
+        pid: relay.pid,
+        artifactDir: art?.artifactDir ?? relay.outDir ?? null,
+      });
+    }
+
+    // 3. Standalone running CLI processes (when not owned by a relay)
+    for (const proc of this.processResult.standalone) {
+      const id = `proc:${proc.pid}`;
+      tasks.set(id, {
+        id,
+        source: "process",
+        parentAgentId: null,
+        agentId: proc.agentId,
+        lane: null,
+        model: null,
+        effort: null,
+        status: "running",
+        activity: "typing",
+        workdir: proc.workdir,
+        repoName: proc.workdir ? basename(proc.workdir) : null,
+        briefSummary: `Interactive ${proc.agentId} session${proc.workdir ? ` in ${basename(proc.workdir)}` : ""}`,
+        briefFull: proc.args,
+        startedAt: new Date(Date.now() - proc.elapsedSec * 1000).toISOString(),
+        finishedAt: null,
+        durationMs: proc.elapsedSec * 1000,
+        exitCode: null,
+        touchedFiles: [],
+        finalMessage: null,
+        errorMessage: null,
+        recentLogs: [`PID ${proc.pid} · ${proc.args}`],
+        pid: proc.pid,
+        artifactDir: null,
+      });
+    }
+
+    // 4. API active tasks
+    for (const [id, task] of this.apiTasks) {
+      tasks.set(id, task);
+    }
+
+    // 5. Demo tasks (when enabled)
+    if (this.demoMode) {
+      for (const [id, task] of this.demoTasks) {
+        tasks.set(id, task);
+      }
+    }
+
+    return Array.from(tasks.values()).sort(
+      (a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt),
+    );
+  }
+
+  public getSnapshot(): MonitorSnapshot {
+    const tasks = this.buildTasks();
+    const now = Date.now();
+
+    // Purge expired API overrides
+    for (const [key, ov] of this.apiAgentOverrides) {
+      if (ov.expiresAt < now) this.apiAgentOverrides.delete(key);
+    }
+
+    const agentsMap = new Map<string, AgentInfo>();
+    for (const base of this.fleetAgents) {
+      agentsMap.set(base.id, {
+        ...base,
+        activePids: [],
+        stats: { completed: 0, failed: 0, timedOut: 0, active: 0 },
+      });
+    }
+
+    const ensureAgent = (id: string): AgentInfo => {
+      let existing = agentsMap.get(id);
+      if (!existing) {
+        existing = {
+          id,
+          name: id,
+          binary: id,
+          installed: true,
+          authenticated: null,
+          version: null,
+          path: null,
+          color: "#64748b",
+          accentColor: "#cbd5e1",
+          role: "Custom Agent",
+          lanes: [],
+          state: "idle",
+          activity: "idle",
+          statusText: "Standing by",
+          currentTaskId: null,
+          activePids: [],
+          lastSeenAt: null,
+          stats: { completed: 0, failed: 0, timedOut: 0, active: 0 },
+        };
+        agentsMap.set(id, existing);
+      }
+      return existing;
+    };
+
+    // Tally stats & find active work per agent
+    const activeByAgent = new Map<string, DelegationTask[]>();
+    const delegatingFrom = new Map<string, DelegationTask[]>();
+    const latestErrorByAgent = new Map<string, DelegationTask>();
+
+    for (const task of tasks) {
+      const worker = ensureAgent(task.agentId);
+      if (task.status === "running") {
+        worker.stats.active += 1;
+        if (task.pid) worker.activePids.push(task.pid);
+        const list = activeByAgent.get(task.agentId) || [];
+        list.push(task);
+        activeByAgent.set(task.agentId, list);
+
+        if (task.parentAgentId && task.parentAgentId !== "user") {
+          ensureAgent(task.parentAgentId);
+          const dList = delegatingFrom.get(task.parentAgentId) || [];
+          dList.push(task);
+          delegatingFrom.set(task.parentAgentId, dList);
+        }
+      } else if (task.status === "completed") {
+        worker.stats.completed += 1;
+      } else if (task.status === "timeout" || task.status === "stalled") {
+        worker.stats.timedOut += 1;
+        if (!latestErrorByAgent.has(task.agentId)) {
+          latestErrorByAgent.set(task.agentId, task);
+        }
+      } else {
+        worker.stats.failed += 1;
+        if (!latestErrorByAgent.has(task.agentId)) {
+          latestErrorByAgent.set(task.agentId, task);
+        }
+      }
+
+      if (!worker.lastSeenAt || Date.parse(task.startedAt) > Date.parse(worker.lastSeenAt)) {
+        worker.lastSeenAt = task.finishedAt || task.startedAt;
+      }
+    }
+
+    for (const agent of agentsMap.values()) {
+      const outgoing = delegatingFrom.get(agent.id);
+      const running = activeByAgent.get(agent.id);
+      const apiOverride = this.apiAgentOverrides.get(agent.id);
+      const recentError = latestErrorByAgent.get(agent.id);
+
+      if (outgoing && outgoing.length > 0) {
+        const first = outgoing[0];
+        agent.state = "delegating";
+        agent.activity = "thinking";
+        agent.currentTaskId = first.id;
+        agent.statusText = `Delegating → ${first.agentId}${first.lane ? ` (${first.lane})` : ""}`;
+      } else if (running && running.length > 0) {
+        const current = running[0];
+        agent.state = current.activity === "reading" ? "reading" : "working";
+        agent.activity = current.activity;
+        agent.currentTaskId = current.id;
+        agent.statusText = current.briefSummary;
+      } else if (apiOverride) {
+        agent.state = apiOverride.state;
+        agent.activity = apiOverride.activity;
+        agent.statusText = apiOverride.statusText;
+      } else if (
+        recentError &&
+        recentError.finishedAt &&
+        now - Date.parse(recentError.finishedAt) < ERROR_ALERT_WINDOW_MS
+      ) {
+        agent.state = "error";
+        agent.activity = "idle";
+        agent.currentTaskId = recentError.id;
+        agent.statusText = recentError.errorMessage || `Recent ${recentError.status}`;
+      } else if (!agent.installed && !this.demoMode) {
+        agent.state = "offline";
+        agent.activity = "idle";
+        agent.statusText = "Not installed";
+      } else {
+        agent.state = "idle";
+        agent.activity = "idle";
+        agent.statusText = agent.installed ? "Chilling in break room" : "Simulated (demo)";
+      }
+    }
+
+    const edges: DelegationEdge[] = tasks
+      .filter((t) => Boolean(t.parentAgentId) || t.source === "relay")
+      .slice(0, 80)
+      .map((t) => {
+        const from = t.parentAgentId || "user";
+        return {
+          id: `edge:${t.id}`,
+          fromAgentId: from,
+          toAgentId: t.agentId,
+          taskId: t.id,
+          lane: t.lane,
+          label: t.lane ? `${t.lane}` : t.model || "task",
+          status: t.status,
+          createdAt: t.startedAt,
+          updatedAt: t.finishedAt || t.startedAt,
+        };
+      });
+
+    const agents = Array.from(agentsMap.values());
+    const summary = {
+      totalAgents: agents.length,
+      readyAgents: agents.filter((a) => a.installed).length,
+      activeTasks: tasks.filter((t) => t.status === "running").length,
+      activeDelegations: tasks.filter((t) => t.status === "running" && Boolean(t.parentAgentId)).length,
+      completedTasks: tasks.filter((t) => t.status === "completed").length,
+      failedTasks: tasks.filter(
+        (t) => t.status === "failed" || t.status === "timeout" || t.status === "stalled",
+      ).length,
+    };
+
+    return {
+      startedAt: this.startedAt,
+      demoMode: this.demoMode,
+      agents,
+      lanes: this.lanes,
+      tasks,
+      edges,
+      events: this.events,
+      summary,
+    };
+  }
+}

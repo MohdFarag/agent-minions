@@ -1,0 +1,131 @@
+export type AgentState =
+  | "idle"
+  | "working"
+  | "reading"
+  | "delegating"
+  | "waiting_input"
+  | "error"
+  | "offline";
+
+export type TaskStatus =
+  | "running"
+  | "completed"
+  | "failed"
+  | "timeout"
+  | "stalled"
+  | "unavailable";
+
+export type TaskActivity =
+  | "typing"
+  | "reading"
+  | "shell"
+  | "thinking"
+  | "waiting"
+  | "idle";
+
+export interface AgentStats {
+  completed: number;
+  failed: number;
+  timedOut: number;
+  active: number;
+}
+
+export interface AgentInfo {
+  id: string;
+  name: string;
+  binary: string;
+  installed: boolean;
+  authenticated: boolean | null;
+  version: string | null;
+  path: string | null;
+  color: string;
+  accentColor: string;
+  role: string;
+  lanes: string[];
+  state: AgentState;
+  activity: TaskActivity;
+  statusText: string;
+  currentTaskId: string | null;
+  activePids: number[];
+  lastSeenAt: string | null;
+  stats: AgentStats;
+}
+
+export interface DelegationTask {
+  id: string;
+  source: "relay" | "process" | "api" | "demo";
+  parentAgentId: string | null;
+  agentId: string;
+  lane: string | null;
+  model: string | null;
+  effort: string | null;
+  status: TaskStatus;
+  activity: TaskActivity;
+  workdir: string | null;
+  repoName: string | null;
+  briefSummary: string;
+  briefFull: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+  durationMs: number | null;
+  exitCode: number | null;
+  touchedFiles: string[];
+  finalMessage: string | null;
+  errorMessage: string | null;
+  recentLogs: string[];
+  pid: number | null;
+  artifactDir: string | null;
+}
+
+export interface DelegationEdge {
+  id: string;
+  fromAgentId: string;
+  toAgentId: string;
+  taskId: string;
+  lane: string | null;
+  label: string;
+  status: TaskStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MonitorEvent {
+  id: string;
+  timestamp: string;
+  type: string;
+  agentId: string;
+  parentAgentId?: string | null;
+  taskId?: string | null;
+  message: string;
+  level: "info" | "success" | "warn" | "error";
+}
+
+export interface FleetLane {
+  name: string;
+  implementer: string;
+  model?: string;
+  effort?: string;
+  variant?: string;
+  readOnly?: boolean;
+  source: "global" | "project";
+}
+
+export interface MonitorSummary {
+  totalAgents: number;
+  readyAgents: number;
+  activeTasks: number;
+  activeDelegations: number;
+  completedTasks: number;
+  failedTasks: number;
+}
+
+export interface MonitorSnapshot {
+  startedAt: string;
+  demoMode: boolean;
+  agents: AgentInfo[];
+  lanes: FleetLane[];
+  tasks: DelegationTask[];
+  edges: DelegationEdge[];
+  events: MonitorEvent[];
+  summary: MonitorSummary;
+}
