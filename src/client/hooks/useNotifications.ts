@@ -6,6 +6,7 @@ export type NotificationMode = "watched" | "failures" | "all";
 interface NotificationSettings {
   enabled: boolean;
   sound: boolean;
+  desktop: boolean;
   mode: NotificationMode;
   watchedTaskIds: string[];
   watchedAgents: string[];
@@ -16,6 +17,7 @@ const STORAGE_KEY = "agent-minions:notifications:v1";
 const DEFAULT_SETTINGS: NotificationSettings = {
   enabled: true,
   sound: true,
+  desktop: true,
   mode: "failures",
   watchedTaskIds: [],
   watchedAgents: [],
@@ -28,22 +30,55 @@ function loadSettings(): NotificationSettings {
     const parsed = JSON.parse(raw) as Partial<NotificationSettings>;
     return {
       enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : true,
+      desktop: parsed.desktop !== false,
       sound: typeof parsed.sound === "boolean" ? parsed.sound : true,
       mode:
-        parsed.mode === "watched" || parsed.mode === "failures" || parsed.mode === "all"
+        parsed.mode === "watched" ||
+        parsed.mode === "failures" ||
+        parsed.mode === "all"
           ? parsed.mode
           : "failures",
-      watchedTaskIds: Array.isArray(parsed.watchedTaskIds) ? parsed.watchedTaskIds : [],
-      watchedAgents: Array.isArray(parsed.watchedAgents) ? parsed.watchedAgents : [],
+      watchedTaskIds: Array.isArray(parsed.watchedTaskIds)
+        ? parsed.watchedTaskIds
+        : [],
+      watchedAgents: Array.isArray(parsed.watchedAgents)
+        ? parsed.watchedAgents
+        : [],
     };
   } catch {
     return DEFAULT_SETTINGS;
   }
 }
 
+export function shouldNotify(
+  s: Pick<
+    NotificationSettings,
+    "enabled" | "mode" | "watchedTaskIds" | "watchedAgents"
+  >,
+  alert: NotificationAlert,
+): boolean {
+  if (!s.enabled) return false;
+  // Legacy monitor versions used "running" for a disappeared PID.
+  const failure = ["failed", "timeout", "stalled", "unavailable"].includes(
+    alert.status,
+  );
+  if (!failure && alert.status !== "completed") return false;
+  if (alert.taskId === "test-notification" || s.mode === "all") return true;
+  if (s.mode === "failures" && failure) return true;
+  return (
+    s.watchedAgents.includes(alert.agentId) ||
+    [alert.taskId, ...(alert.relatedTaskIds ?? [])].some((id) =>
+      s.watchedTaskIds.includes(id),
+    )
+  );
+}
+
 function playChime(ok: boolean): void {
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const now = ctx.currentTime;
@@ -90,22 +125,8 @@ export function useNotifications() {
 
   const handleAlert = useCallback((alert: NotificationAlert) => {
     const s = settingsRef.current;
-    if (!s.enabled) return;
-
-    const isTest = alert.taskId === "test-notification";
-    const alertTaskIds = [alert.taskId, ...(alert.relatedTaskIds ?? [])];
-    const isWatched =
-      alertTaskIds.some((id) => s.watchedTaskIds.includes(id)) ||
-      s.watchedAgents.includes(alert.agentId);
+    if (!shouldNotify(s, alert)) return;
     const isFailure = alert.status !== "completed";
-
-    const shouldNotify =
-      isTest ||
-      s.mode === "all" ||
-      (s.mode === "failures" && (isFailure || isWatched)) ||
-      (s.mode === "watched" && isWatched);
-
-    if (!shouldNotify) return;
 
     setToasts((prev) => [alert, ...prev].slice(0, 4));
     window.setTimeout(() => {
@@ -116,7 +137,11 @@ export function useNotifications() {
       playChime(!isFailure);
     }
 
-    if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+    if (
+      s.desktop &&
+      typeof Notification !== "undefined" &&
+      Notification.permission === "granted"
+    ) {
       try {
         new Notification(alert.title, {
           body: alert.body,
@@ -132,6 +157,7 @@ export function useNotifications() {
     if (typeof Notification === "undefined") return;
     const res = await Notification.requestPermission();
     setPermission(res);
+    setSettings((prev) => ({ ...prev, desktop: res === "granted" }));
   }, []);
 
   const toggleWatchTask = useCallback((taskId: string) => {
@@ -180,13 +206,18 @@ export function useNotifications() {
     setSettings((prev) => ({ ...prev, mode }));
   }, []);
 
-  const triggerTestNotification = useCallback(async () => {
-    if (typeof Notification !== "undefined" && Notification.permission === "default") {
-      const res = await Notification.requestPermission();
-      setPermission(res);
-    }
-    await fetch("/api/notifications/test", { method: "POST" });
-  }, []);
+  const triggerTestNotification = useCallback(() => {
+    handleAlert({
+      id: crypto.randomUUID(),
+      taskId: "test-notification",
+      agentId: "studio",
+      parentAgentId: null,
+      status: "completed",
+      title: "Test notification",
+      body: "Your alert settings are working in this browser.",
+      timestamp: new Date().toISOString(),
+    });
+  }, [handleAlert]);
 
   return {
     settings,
@@ -200,6 +231,8 @@ export function useNotifications() {
     isWatchingAgent,
     setEnabled,
     setSound,
+    setDesktop: (desktop: boolean) =>
+      setSettings((prev) => ({ ...prev, desktop })),
     setMode,
     requestBrowserPermission,
     triggerTestNotification,

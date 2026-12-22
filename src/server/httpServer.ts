@@ -1,10 +1,17 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { isIP } from "node:net";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
-import type { AgentQuota, NotificationAlert } from "../shared/types.js";
+import type { NotificationAlert } from "../shared/types.js";
 import type { DemoSimulator } from "./demoSimulator.js";
-import type { MonitorStore, StarStatusPayload, StructuredEventPayload } from "./store.js";
+import type { MonitorStore } from "./store.js";
+import {
+  parseEventPayload,
+  parseQuotaPayload,
+  parseStatusPayload,
+  ValidationError,
+} from "./validation.js";
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -35,6 +42,27 @@ class HttpError extends Error {
 }
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+/**
+ * Blocks DNS rebinding: a web page can point its own domain at 127.0.0.1, and then its Origin
+ * and Host match. Only loopback names, IP addresses (which cannot be rebound) and names listed
+ * in AGENT_MINIONS_ALLOWED_HOSTS are served. Browsers always send Host, so a missing one is fine.
+ */
+function isAllowedHost(req: IncomingMessage, extraHosts: ReadonlySet<string>): boolean {
+  const host = req.headers.host;
+  if (!host) return true;
+  try {
+    const name = new URL(`http://${host}`).hostname.toLowerCase();
+    return (
+      LOOPBACK_HOSTS.has(name) ||
+      name.endsWith(".localhost") ||
+      isIP(name.replace(/^\[|\]$/g, "")) !== 0 ||
+      extraHosts.has(name)
+    );
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Browsers always send Origin on cross-site POSTs. Allow requests with no Origin
@@ -71,7 +99,7 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return {};
   const parsed = JSON.parse(raw);
-  if (!parsed || typeof parsed !== "object") {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new HttpError(400, "Expected JSON object");
   }
   return parsed as Record<string, unknown>;
@@ -116,9 +144,28 @@ export async function startHttpServer(options: {
   const webhookUrl =
     options.notifyWebhookUrl ?? process.env.AGENT_MINIONS_NOTIFY_WEBHOOK ?? "";
 
+  const allowedHosts = new Set(
+    [host, ...(process.env.AGENT_MINIONS_ALLOWED_HOSTS || "").split(",")]
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean),
+  );
+
   const server = createServer(async (req, res) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
-    const pathname = url.pathname;
+    let pathname: string;
+    try {
+      // Throws on targets such as "//". Uncaught here, it would end the process.
+      pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
+    } catch {
+      sendJson(res, 400, { error: "Invalid request URL" });
+      return;
+    }
+
+    if (!isAllowedHost(req, allowedHosts)) {
+      sendJson(res, 403, {
+        error: "Host not allowed. Add it to AGENT_MINIONS_ALLOWED_HOSTS to use this name.",
+      });
+      return;
+    }
 
     if (pathname.startsWith("/api/") && !isAllowedOrigin(req)) {
       sendJson(res, 403, { error: "Cross-origin requests are not allowed" });
@@ -153,17 +200,8 @@ export async function startHttpServer(options: {
 
       if (req.method === "POST" && pathname === "/api/quota") {
         const body = await readJsonBody(req);
-        if (body.quotas && typeof body.quotas === "object") {
-          store.upsertPushedQuotas(body.quotas as Record<string, AgentQuota>);
-          sendJson(res, 200, { ok: true });
-          return;
-        }
-        if (typeof body.agentId === "string" && body.quota && typeof body.quota === "object") {
-          store.upsertPushedQuotas({ [body.agentId]: body.quota as AgentQuota });
-          sendJson(res, 200, { ok: true });
-          return;
-        }
-        sendJson(res, 400, { error: "Expected { quotas } or { agentId, quota }" });
+        store.upsertPushedQuotas(parseQuotaPayload(body));
+        sendJson(res, 200, { ok: true });
         return;
       }
 
@@ -175,22 +213,14 @@ export async function startHttpServer(options: {
 
       if (req.method === "POST" && pathname === "/api/status") {
         const body = await readJsonBody(req);
-        if (typeof body.state !== "string") {
-          sendJson(res, 400, { error: "Missing required field: state" });
-          return;
-        }
-        const result = store.applyStarStatus(body as unknown as StarStatusPayload);
+        const result = store.applyStarStatus(parseStatusPayload(body));
         sendJson(res, 200, result);
         return;
       }
 
       if (req.method === "POST" && pathname === "/api/events") {
         const body = await readJsonBody(req);
-        if (typeof body.type !== "string" || typeof body.agentId !== "string") {
-          sendJson(res, 400, { error: "Missing required fields: type, agentId" });
-          return;
-        }
-        const task = store.applyStructuredEvent(body as unknown as StructuredEventPayload);
+        const task = store.applyStructuredEvent(parseEventPayload(body));
         sendJson(res, 200, { ok: true, task });
         return;
       }
@@ -251,7 +281,8 @@ export async function startHttpServer(options: {
       res.end("Agent Minions API server running. Build frontend with `npm run build` or run `npm run dev`.");
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Bad request";
-      const status = err instanceof HttpError ? err.statusCode : err instanceof SyntaxError ? 400 : 500;
+      const badInput = err instanceof SyntaxError || err instanceof ValidationError;
+      const status = err instanceof HttpError ? err.statusCode : badInput ? 400 : 500;
       sendJson(res, status, { error: message });
     }
   });
@@ -259,7 +290,8 @@ export async function startHttpServer(options: {
   const wss = new WebSocketServer({
     server,
     path: "/ws",
-    verifyClient: ({ req }: { req: IncomingMessage }) => isAllowedOrigin(req),
+    verifyClient: ({ req }: { req: IncomingMessage }) =>
+      isAllowedHost(req, allowedHosts) && isAllowedOrigin(req),
   });
   const clients = new Set<WebSocket>();
 

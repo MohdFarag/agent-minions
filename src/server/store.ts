@@ -17,7 +17,8 @@ import type {
 } from "../shared/types.js";
 import { parseChatTurns, type ParsedRelayArtifact } from "./artifactWatcher.js";
 import type { DetectedRelay, ProcessScanResult } from "./processScanner.js";
-import { computeProgression, pickEmployeeOfTheDay } from "./progression.js";
+import { normalizeStoredTask } from "./validation.js";
+import { computeProgression, pickEmployeeOfTheDay, taskXpFor } from "./progression.js";
 
 const MAX_HISTORY_TASKS = 150;
 const MAX_EVENTS = 120;
@@ -25,6 +26,8 @@ const ERROR_ALERT_WINDOW_MS = 90_000;
 /** How long to wait for a vanished relay/process to reappear under its artifact ID before alerting. */
 const EXIT_GRACE_MS = 10_000;
 const RELAY_MATCH_WINDOW_MS = 30_000;
+/** A run with no result.json, no live relay process, and no file changes for this long is dead. */
+const DEAD_RUN_IDLE_MS = 10 * 60_000;
 
 function persistSignature(task: DelegationTask): string {
   return JSON.stringify([
@@ -67,6 +70,14 @@ export interface StructuredEventPayload {
   detail?: string;
 }
 
+/** Totals from tasks trimmed out of history, so XP and stats never go down. */
+interface RetiredTotals {
+  xp: number;
+  completed: number;
+  failed: number;
+  timedOut: number;
+}
+
 interface ApiAgentOverride {
   state: AgentState;
   activity: TaskActivity;
@@ -79,6 +90,8 @@ export class MonitorStore extends EventEmitter {
   private readonly startedAt = new Date().toISOString();
   private readonly dataDir: string;
   private readonly historyPath: string;
+  private readonly retiredPath: string;
+  private retired = new Map<string, RetiredTotals>();
 
   private demoMode = false;
   private fleetAgents: AgentInfo[] = [];
@@ -111,6 +124,8 @@ export class MonitorStore extends EventEmitter {
       process.env.AGENT_MINIONS_DATA_DIR ||
       join(homedir(), ".local", "share", "agent-minions");
     this.historyPath = join(this.dataDir, "history.jsonl");
+    this.retiredPath = join(this.dataDir, "retired-stats.json");
+    this.loadRetired();
     this.demoMode = Boolean(options.demoMode);
     this.loadHistory();
   }
@@ -132,8 +147,8 @@ export class MonitorStore extends EventEmitter {
       // Later lines are newer versions of the same task, so read them all and keep the last.
       for (const line of lines) {
         try {
-          const task = JSON.parse(line) as DelegationTask;
-          if (task && task.id && task.agentId) {
+          const task = normalizeStoredTask(JSON.parse(line));
+          if (task) {
             if (!Array.isArray(task.chatTurns)) {
               task.chatTurns = parseChatTurns({
                 briefFull: task.briefFull,
@@ -154,8 +169,12 @@ export class MonitorStore extends EventEmitter {
           // ignore malformed line
         }
       }
-      this.trimTaskMap(this.persistedTasks, MAX_HISTORY_TASKS);
-      if (this.historyLineCount > MAX_HISTORY_TASKS * 2) this.compactHistory();
+      const loadedCount = this.persistedTasks.size;
+      this.trimPersisted();
+      // Rewrite the file whenever tasks were retired, so they are not counted again next start.
+      if (this.persistedTasks.size < loadedCount || this.historyLineCount > MAX_HISTORY_TASKS * 2) {
+        this.compactHistory();
+      }
     } catch {
       // ignore unreadable history
     }
@@ -188,17 +207,85 @@ export class MonitorStore extends EventEmitter {
     if (task.status === "running") return false;
     const sig = persistSignature(task);
     if (this.persistedSignatures.get(task.id) === sig) return false;
+    // A task older than everything kept would be trimmed straight away (and its XP retired
+    // again), e.g. an old artifact still on disk after it was retired. Leave it out.
+    if (!this.persistedTasks.has(task.id) && this.persistedTasks.size >= MAX_HISTORY_TASKS) {
+      let oldest = Infinity;
+      for (const t of this.persistedTasks.values()) oldest = Math.min(oldest, Date.parse(t.startedAt));
+      if (Date.parse(task.startedAt) <= oldest) return false;
+    }
     this.persistedSignatures.set(task.id, sig);
     this.lastPersistedIds.add(task.id);
     this.persistedTasks.delete(task.id);
     this.persistedTasks.set(task.id, task);
-    this.trimTaskMap(this.persistedTasks, MAX_HISTORY_TASKS);
+    const retiredAny = this.trimPersisted();
 
     try {
       this.ensureDataDir();
-      appendFileSync(this.historyPath, `${JSON.stringify(task)}\n`, "utf8");
-      this.historyLineCount += 1;
-      if (this.historyLineCount > MAX_HISTORY_TASKS * 2) this.compactHistory();
+      if (retiredAny) {
+        // Drop retired tasks from the file too, so a restart does not count them twice.
+        this.compactHistory();
+      } else {
+        appendFileSync(this.historyPath, `${JSON.stringify(task)}\n`, "utf8");
+        this.historyLineCount += 1;
+        if (this.historyLineCount > MAX_HISTORY_TASKS * 2) this.compactHistory();
+      }
+    } catch {
+      // non-fatal
+    }
+    return true;
+  }
+
+  private loadRetired(): void {
+    if (!existsSync(this.retiredPath)) return;
+    try {
+      const raw = JSON.parse(readFileSync(this.retiredPath, "utf8")) as Record<string, RetiredTotals>;
+      for (const [id, t] of Object.entries(raw)) {
+        if (t && typeof t.xp === "number") {
+          this.retired.set(id, {
+            xp: t.xp,
+            completed: t.completed || 0,
+            failed: t.failed || 0,
+            timedOut: t.timedOut || 0,
+          });
+        }
+      }
+    } catch {
+      // ignore malformed file
+    }
+  }
+
+  private retiredFor(agentId: string): RetiredTotals {
+    let r = this.retired.get(agentId);
+    if (!r) {
+      r = { xp: 0, completed: 0, failed: 0, timedOut: 0 };
+      this.retired.set(agentId, r);
+    }
+    return r;
+  }
+
+  /** Keeps the newest saved tasks and folds the dropped ones into the retired totals. */
+  private trimPersisted(): boolean {
+    if (this.persistedTasks.size <= MAX_HISTORY_TASKS) return false;
+    const sorted = Array.from(this.persistedTasks.values()).sort(
+      (a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt),
+    );
+    for (const task of sorted.slice(MAX_HISTORY_TASKS)) {
+      this.persistedTasks.delete(task.id);
+      this.persistedSignatures.delete(task.id);
+      if (task.source === "demo") continue;
+      const worker = this.retiredFor(task.agentId);
+      worker.xp += taskXpFor(task, task.agentId);
+      if (task.status === "completed") worker.completed += 1;
+      else if (task.status === "timeout" || task.status === "stalled") worker.timedOut += 1;
+      else if (task.status === "failed") worker.failed += 1;
+      if (task.parentAgentId && task.parentAgentId !== task.agentId) {
+        this.retiredFor(task.parentAgentId).xp += taskXpFor(task, task.parentAgentId);
+      }
+    }
+    try {
+      this.ensureDataDir();
+      writeFileSync(this.retiredPath, JSON.stringify(Object.fromEntries(this.retired)), "utf8");
     } catch {
       // non-fatal
     }
@@ -256,17 +343,25 @@ export class MonitorStore extends EventEmitter {
     }
 
     for (const [id, pending] of this.pendingExits) {
+      if (byId.get(id)?.status === "running") {
+        // It came back (e.g. one scan missed it), so it never exited.
+        this.pendingExits.delete(id);
+        continue;
+      }
       const replacement = this.findFinishedReplacement(pending.task, tasks);
       if (replacement) {
         this.pendingExits.delete(id);
         this.emitCompletionAlert(replacement, [id]);
       } else if (now - pending.since >= EXIT_GRACE_MS) {
         this.pendingExits.delete(id);
-        this.emitCompletionAlert(
-          { ...pending.task, finishedAt: new Date(now).toISOString() },
-          [],
-          true,
-        );
+        // ps can only tell us that the PID disappeared. No outcome is known.
+        this.pushEvent({
+          type: "process_exit",
+          level: "info",
+          agentId: pending.task.agentId,
+          parentAgentId: pending.task.parentAgentId,
+          message: pending.task.briefSummary + " ended without a reported result.",
+        });
       }
     }
 
@@ -296,18 +391,16 @@ export class MonitorStore extends EventEmitter {
   private emitCompletionAlert(
     task: DelegationTask,
     relatedTaskIds: string[] = [],
-    exitUnknown = false,
   ): void {
+    if (task.status === "running") return;
     const flow = task.parentAgentId ? `${task.parentAgentId} → ${task.agentId}` : task.agentId;
-    const statusLabel = exitUnknown
-      ? "exited"
-      : task.status === "completed"
-        ? "finished"
-        : task.status === "timeout"
-          ? "timed out"
-          : task.status === "stalled"
-            ? "stalled"
-            : "failed";
+    const statusLabel = {
+      completed: "finished",
+      timeout: "timed out",
+      stalled: "stalled",
+      unavailable: "unavailable",
+      failed: "failed",
+    }[task.status];
     const alert: NotificationAlert = {
       id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       taskId: task.id,
@@ -315,9 +408,7 @@ export class MonitorStore extends EventEmitter {
       parentAgentId: task.parentAgentId,
       status: task.status,
       title: `${flow} ${statusLabel}`,
-      body: exitUnknown
-        ? `Process exited (exit status unknown) · ${task.briefSummary}`
-        : task.errorMessage || task.finalMessage?.split(/\r?\n/)[0] || task.briefSummary,
+      body: task.errorMessage || task.finalMessage?.split(/\r?\n/)[0] || task.briefSummary,
       timestamp: new Date().toISOString(),
       ...(relatedTaskIds.length > 0 ? { relatedTaskIds } : {}),
     };
@@ -430,6 +521,7 @@ export class MonitorStore extends EventEmitter {
   ): void {
     this.processResult = processResult;
     this.artifacts = artifacts;
+    this.artifacts = this.markDeadRuns(artifacts, Date.now());
 
     const currentRelayKeys = new Set<string>();
     for (const relay of processResult.relays) {
@@ -778,6 +870,32 @@ export class MonitorStore extends EventEmitter {
     };
   }
 
+  /**
+   * A run that crashed before writing result.json would otherwise look "running" until it ages
+   * out of the scan (48h). Mark it stalled when no relay process owns it and it went quiet.
+   */
+  private markDeadRuns(artifacts: ParsedRelayArtifact[], now: number): ParsedRelayArtifact[] {
+    const owned = new Set<string>();
+    for (const relay of this.processResult.relays) {
+      const match = this.findMatchingArtifactForRelay(relay);
+      if (match) owned.add(match.artifactDir);
+    }
+    return artifacts.map((art) => {
+      if (art.status !== "running" || owned.has(art.artifactDir)) return art;
+      const last = art.lastActivityMs ?? Date.parse(art.startedAt);
+      if (now - last < DEAD_RUN_IDLE_MS) return art;
+      const finishedAt = new Date(last).toISOString();
+      return {
+        ...art,
+        status: "stalled",
+        activity: "idle",
+        finishedAt,
+        durationMs: Math.max(0, last - Date.parse(art.startedAt)),
+        errorMessage: "No result.json and no live process: the run likely crashed",
+      };
+    });
+  }
+
   /** Keeps a parent learned before a restart when the live data no longer knows it. */
   private withPersistedParent(task: DelegationTask): DelegationTask {
     if (task.parentAgentId) return task;
@@ -917,14 +1035,14 @@ export class MonitorStore extends EventEmitter {
 
     for (const proc of this.processResult.standalone) {
       const id = `proc:${proc.pid}`;
-      const briefSummary = `Interactive ${proc.agentId} session${proc.workdir ? ` in ${basename(proc.workdir)}` : ""}`;
+      const briefSummary = `${proc.agentId} session${proc.workdir ? ` in ${basename(proc.workdir)}` : ""}`;
       tasks.set(id, {
         id,
         source: "process",
         parentAgentId: null,
         agentId: proc.agentId,
         lane: null,
-        model: null,
+        model: proc.model ?? null,
         effort: null,
         status: "running",
         activity: "typing",
@@ -978,11 +1096,20 @@ export class MonitorStore extends EventEmitter {
     }
 
     const agentsMap = new Map<string, AgentInfo>();
+    const baseStats = (id: string) => {
+      const r = this.retired.get(id);
+      return {
+        completed: r?.completed ?? 0,
+        failed: r?.failed ?? 0,
+        timedOut: r?.timedOut ?? 0,
+        active: 0,
+      };
+    };
     for (const base of this.fleetAgents) {
       agentsMap.set(base.id, {
         ...base,
         activePids: [],
-        stats: { completed: 0, failed: 0, timedOut: 0, active: 0 },
+        stats: baseStats(base.id),
         quota: this.quotas.get(base.id) || base.quota || null,
       });
     }
@@ -1008,7 +1135,7 @@ export class MonitorStore extends EventEmitter {
           currentTaskId: null,
           activePids: [],
           lastSeenAt: null,
-          stats: { completed: 0, failed: 0, timedOut: 0, active: 0 },
+          stats: baseStats(id),
           quota: this.quotas.get(id) || null,
         };
         agentsMap.set(id, existing);
@@ -1096,7 +1223,7 @@ export class MonitorStore extends EventEmitter {
       } else {
         agent.state = "idle";
         agent.activity = "idle";
-        agent.statusText = agent.installed ? "Chilling in break room" : "Simulated (demo)";
+        agent.statusText = agent.installed ? "Standing by" : "Simulated (demo)";
       }
     }
 
@@ -1120,9 +1247,9 @@ export class MonitorStore extends EventEmitter {
 
     const agents = Array.from(agentsMap.values()).map((agent) => ({
       ...agent,
-      progression: computeProgression(tasks, agent.id),
+      progression: computeProgression(tasks, agent.id, this.retired.get(agent.id)?.xp ?? 0),
     }));
-    const employeeOfTheDayId = pickEmployeeOfTheDay(agents);
+    const employeeOfTheDayId = pickEmployeeOfTheDay(agents, tasks);
 
     const summary = {
       totalAgents: agents.length,

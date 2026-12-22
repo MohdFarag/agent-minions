@@ -34,6 +34,37 @@ export interface ParsedRelayArtifact {
   recentLogs: string[];
   chatTurns: ChatTurn[];
   tokenUsage: TokenUsage | null;
+  /** Latest change to any file in the run directory (epoch ms). */
+  lastActivityMs?: number;
+}
+
+/**
+ * When the run started, for directories without a recorded start time. Some filesystems
+ * (overlay, NFS) report no birth time (0), so fall back to the oldest file in the directory.
+ */
+function runStartMs(dirPath: string, dirStat: { birthtimeMs: number; mtimeMs: number }): number {
+  if (dirStat.birthtimeMs > 0) return dirStat.birthtimeMs;
+  let oldest = dirStat.mtimeMs;
+  for (const name of ARTIFACT_FILES) {
+    try {
+      oldest = Math.min(oldest, statSync(join(dirPath, name)).mtimeMs);
+    } catch {
+      // missing file
+    }
+  }
+  return oldest;
+}
+
+function lastActivityMs(dirPath: string, dirMtimeMs: number): number {
+  let latest = dirMtimeMs;
+  for (const name of ARTIFACT_FILES) {
+    try {
+      latest = Math.max(latest, statSync(join(dirPath, name)).mtimeMs);
+    } catch {
+      // missing file
+    }
+  }
+  return latest;
 }
 
 const KNOWN_ORCHESTRATORS = new Set(["kiro", "claude", "codex", "agy", "opencode", "copilot"]);
@@ -514,7 +545,7 @@ export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | nu
     const startedAt =
       typeof result.startedAt === "string"
         ? result.startedAt
-        : dirStat.birthtime.toISOString();
+        : new Date(runStartMs(canonicalDir, dirStat)).toISOString();
     const finishedAt =
       typeof result.finishedAt === "string"
         ? result.finishedAt
@@ -612,7 +643,7 @@ export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | nu
     activity: parsedTail.activity,
     briefSummary: summarizeBrief(briefRaw),
     briefFull,
-    startedAt: dirStat.birthtime.toISOString(),
+    startedAt: new Date(runStartMs(canonicalDir, dirStat)).toISOString(),
     finishedAt: null,
     durationMs: null,
     exitCode: null,
@@ -627,6 +658,7 @@ export function parseRelayArtifactDir(dirPath: string): ParsedRelayArtifact | nu
       status: "running",
     }),
     tokenUsage: null,
+    lastActivityMs: lastActivityMs(canonicalDir, dirStat.mtimeMs),
   };
 }
 

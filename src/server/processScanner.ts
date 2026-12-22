@@ -31,6 +31,7 @@ export interface DetectedRelay {
 }
 
 export interface DetectedStandalone {
+  model?: string | null;
   pid: number;
   ppid: number;
   elapsedSec: number;
@@ -211,6 +212,64 @@ function classifyAgentProcess(proc: ProcessEntry): string | null {
   return null;
 }
 
+/**
+ * Subcommands that mean the CLI is doing agent work. Running the CLI with no subcommand
+ * (an interactive session), or with a prompt or path as its first argument, also counts.
+ * Anything else (servers, daemons, login, version, usage, mcp, ...) is not a work session,
+ * so a new helper mode added by a CLI update stays hidden by default.
+ * Lists come from each CLI's --help.
+ */
+const WORK_SUBCOMMANDS: Record<string, ReadonlySet<string>> = {
+  claude: new Set(),
+  codex: new Set(["exec", "e", "review", "resume", "fork"]),
+  agy: new Set(),
+  opencode: new Set(["run", "mini"]),
+  kiro: new Set(["chat"]),
+  copilot: new Set(["workflow"]),
+  cursor: new Set(),
+  aider: new Set(),
+};
+
+/** Flags whose next token is their value, so it is not mistaken for a subcommand. */
+const VALUE_FLAGS = new Set([
+  "-c", "--config", "-m", "--model", "-p", "--prompt", "--agent", "--format", "--profile",
+  "-C", "--cd", "--dir", "--add-dir", "--output-format", "--input-format", "--permission-mode",
+  "--effort", "--variant", "-s", "--sandbox", "-a", "--ask-for-approval", "-r", "--resume",
+  "--session", "--session-id", "--settings", "--mcp-config", "--allowedTools", "--allowed-tools",
+  "--disallowedTools", "--disallowed-tools", "--append-system-prompt", "--system-prompt",
+  "--max-turns", "--log-level", "--port", "--hostname", "--name", "--app_data_dir",
+]);
+
+const MIN_SESSION_AGE_SEC = 3;
+
+const SUBCOMMAND_SHAPE_RE = /^[a-z][a-z0-9-]*$/;
+
+/** True when an agent CLI process is a real work session, not a helper, server or one-off command. */
+export function isAgentWorkSession(agentId: string, comm: string, args: string): boolean {
+  // `ps` shows "[name]" while a process has no command line yet (just forked or exiting).
+  // That is not a bare interactive session: it says nothing about what the process is.
+  if (/^\[.*\]$/.test(args.trim())) return false;
+  const tokens = tokenizeArgs(args);
+  // Skip the binary, and for node wrappers also the CLI script.
+  const start = comm === "node" || /(?:^|\/)node$/.test(tokens[0] || "") ? 2 : 1;
+  let first: string | null = null;
+  for (let i = start; i < tokens.length; i++) {
+    // ps flattens argv. The next word of a multi-word prompt isn't a subcommand.
+    if (["claude", "agy", "copilot"].includes(agentId) &&
+        /^(?:-p|--print|--prompt)(?:=|$)/.test(tokens[i])) return true;
+    const tok = tokens[i];
+    if (tok.startsWith("-")) {
+      if (!tok.includes("=") && VALUE_FLAGS.has(tok)) i++;
+      continue;
+    }
+    first = tok;
+    break;
+  }
+  if (first === null) return true; // bare CLI: interactive session
+  if (!SUBCOMMAND_SHAPE_RE.test(first)) return true; // a prompt or a path, not a subcommand
+  return WORK_SUBCOMMANDS[agentId]?.has(first) ?? false;
+}
+
 function classifyAncestorIdeOrAgent(proc: ProcessEntry): string | null {
   if (
     /\/opt\/kiro-ide\/kiro\b|\.kiro\//i.test(proc.args) ||
@@ -372,6 +431,15 @@ export function detectRunningAgents(
     if (ownedPids.has(proc.pid)) continue;
     const agentId = classifyAgentProcess(proc);
     if (!agentId) continue;
+    if (!isAgentWorkSession(agentId, proc.comm, proc.args)) continue;
+    // Short, explicitly noninteractive runs may only appear in a single poll.
+    const tokens = tokenizeArgs(proc.args);
+    const directRun = ["claude", "agy", "copilot"].includes(agentId)
+      ? tokens.some(t => /^(?:-p|--print|--prompt)(?:=|$)/.test(t))
+      : (agentId === "codex" && tokens.includes("exec")) ||
+        (agentId === "opencode" && tokens.includes("run")) ||
+        (agentId === "kiro" && tokens.includes("--no-interactive"));
+    if (!directRun && proc.elapsedSec < MIN_SESSION_AGE_SEC) continue;
 
     const parentProc = byPid.get(proc.ppid);
     if (parentProc && classifyAgentProcess(parentProc) === agentId) {
@@ -379,9 +447,14 @@ export function detectRunningAgents(
     }
 
     const workdir = proc.cwd ?? options.resolveCwd?.(proc.pid) ?? null;
+    // Remember launches a private, noninteractive Claude summarizer in a
+    // disposable directory. Keep ordinary -p runs (including those in /tmp).
+    if (agentId === "claude" && directRun && workdir &&
+        /(?:^|\/)remember-summarizer-cwd-[\w-]+\/?$/.test(workdir)) continue;
     if (workdir) addWorkspace(workdir);
 
     standalone.push({
+      model: getFlagValue(tokens, "--model") ?? getFlagValue(tokens, "-m"),
       pid: proc.pid,
       ppid: proc.ppid,
       elapsedSec: proc.elapsedSec,
@@ -406,7 +479,8 @@ function readLinuxProcCwd(pid: number): string | null {
   }
 }
 
-export async function scanProcesses(): Promise<ProcessScanResult> {
+/** Returns null when the process table could not be read, so callers keep the last good scan. */
+export async function scanProcesses(): Promise<ProcessScanResult | null> {
   try {
     const { stdout } = await execFileAsync("ps", ["-eo", "pid=,ppid=,etimes=,comm=,args="], {
       timeout: 2500,
@@ -418,6 +492,6 @@ export async function scanProcesses(): Promise<ProcessScanResult> {
       resolveCwd: readLinuxProcCwd,
     });
   } catch {
-    return { relays: [], standalone: [], workspaceDirs: [] };
+    return null;
   }
 }

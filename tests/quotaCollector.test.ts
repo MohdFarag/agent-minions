@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -61,13 +61,48 @@ describe("quotaCollector", () => {
       "utf8",
     );
 
-    const quota = readCodexQuota(fakeHome);
+    const quota = readCodexQuota(fakeHome, Date.parse("2026-12-01T00:00:00Z"));
     expect(quota).not.toBeNull();
     expect(quota?.source).toBe("session");
     expect(quota?.primaryRemainingPct).toBe(65);
     expect(quota?.windows[0].label).toBe("5h Window");
     expect(quota?.windows[0].usedPct).toBe(35);
     expect(quota?.windows[0].resetsAt).toMatch(/^2026-/);
+  });
+
+  it("looks past a new session without limits, resets stale windows, and uses the tightest", () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "am-codex-q2-"));
+    tempDirs.push(fakeHome);
+    const older = join(fakeHome, ".codex", "sessions", "2026", "12", "06");
+    const newer = join(fakeHome, ".codex", "sessions", "2026", "12", "07");
+    mkdirSync(older, { recursive: true });
+    mkdirSync(newer, { recursive: true });
+    const now = Date.parse("2026-12-07T12:00:00Z");
+    const sec = (iso: string) => Math.floor(Date.parse(iso) / 1000);
+
+    writeFileSync(
+      join(older, "rollout-2026-12-06T09-00-00.jsonl"),
+      JSON.stringify({
+        type: "event_msg",
+        payload: {
+          rate_limits: {
+            // 5h window already reset -> full again; weekly window still nearly used up.
+            primary: { used_percent: 90, window_minutes: 300, resets_at: sec("2026-12-06T14:00:00Z") },
+            secondary: { used_percent: 95, window_minutes: 10080, resets_at: sec("2026-12-10T00:00:00Z") },
+          },
+        },
+      }) + "\n",
+      "utf8",
+    );
+    const newFile = join(newer, "rollout-2026-12-07T11-59-00.jsonl");
+    writeFileSync(newFile, JSON.stringify({ type: "session_meta", id: "new" }) + "\n", "utf8");
+    utimesSync(newFile, new Date(now), new Date(now));
+
+    const quota = readCodexQuota(fakeHome, now);
+    expect(quota?.windows[0].remainingPct).toBe(100);
+    expect(quota?.windows[0].resetsAt).toBeNull();
+    expect(quota?.primaryRemainingPct).toBe(5);
+    expect(quota?.summary).toContain("168h Window");
   });
 
   it("summarizes tracked Claude token usage and cost", () => {

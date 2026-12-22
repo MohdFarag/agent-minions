@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { detectRunningAgents, parseProcessTable } from "../src/server/processScanner.js";
+import {
+  detectRunningAgents,
+  isAgentWorkSession,
+  parseProcessTable,
+} from "../src/server/processScanner.js";
 
 describe("processScanner", () => {
   it("detects nested cross-AI delegations and avoids double-counting relay child CLIs", () => {
@@ -92,4 +96,50 @@ describe("processScanner", () => {
     expect(result.relays).toHaveLength(0);
     expect(result.standalone).toHaveLength(0);
   });
+
+  it("counts only real work sessions as standalone, not helpers or one-off commands", () => {
+    const samplePs = [
+      '10 1 571 codex /usr/lib/chatgpt/resources/codex -c forced_login_method="chatgpt" exec-server --concurrent-requests 32 --remote https://example.invalid/api',
+      "11 1 300 node node /home/u/.bun/bin/copilot version",
+      "12 1 300 agy /home/u/.gemini/bin/agy usage",
+      "13 1 300 opencode opencode serve --port 4096",
+      "14 1 300 codex codex mcp-server",
+      "20 1 300 codex codex -c model=x exec --json fix",
+      "21 1 300 agy agy",
+      '22 1 300 claude claude "fix the login bug"',
+      "23 1 300 opencode opencode /repos/api",
+      "24 1 300 node node /home/u/.bun/bin/copilot --model gpt-5",
+      "25 1 300 kiro-cli kiro-cli chat",
+    ].join("\n");
+
+    const result = detectRunningAgents(parseProcessTable(samplePs));
+    expect(result.standalone.map((s) => s.pid).sort((a, b) => a - b)).toEqual([20, 21, 22, 23, 24, 25]);
+  });
+
+  it("treats unknown subcommands as non-work by default", () => {
+    expect(isAgentWorkSession("codex", "codex", "codex some-new-daemon")).toBe(false);
+    expect(isAgentWorkSession("codex", "codex", "codex --model gpt-5 review")).toBe(true);
+  });
+
+  it("ignores processes with no command line yet and ones younger than a scan", () => {
+    const samplePs = [
+      "30 1 300 agy [agy]",
+      "31 1 0 agy /home/u/.gemini/bin/agy",
+      "32 1 300 agy /home/u/.gemini/bin/agy",
+    ].join("\n");
+    const result = detectRunningAgents(parseProcessTable(samplePs));
+    expect(result.standalone.map((s) => s.pid)).toEqual([32]);
+  });
+});
+
+it("ignores Remember summarizers but still tracks ordinary Claude print sessions", () => {
+  const rows = parseProcessTable([
+    "81 1 9 claude claude -p --output-format json --no-session-persistence",
+    "82 1 9 claude claude -p --output-format json --no-session-persistence",
+  ].join("\n"));
+  const result = detectRunningAgents(rows, {
+    resolveCwd: pid => pid === 81 ? "/tmp/remember-summarizer-cwd-gkq442s7" : "/work/api",
+  });
+  expect(result.standalone.map(p => p.pid)).toEqual([82]);
+  expect(result.workspaceDirs).not.toContain("/tmp/remember-summarizer-cwd-gkq442s7");
 });

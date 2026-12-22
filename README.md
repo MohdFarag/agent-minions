@@ -12,9 +12,12 @@ See at a glance **who is working**, **who delegated what task to whom**, **which
 - **Cross-AI Delegation Tracking:** Watches running `*-delegate/scripts/relay.mjs` processes and walks parent PIDs up the Linux process tree to map exact `Orchestrator → Worker` handoffs (e.g. `Antigravity → Codex [feature]`, `Claude → OpenCode [tests]`).
 - **Non-Invasive Artifact Watcher:** Tails relay temp directories (`delegate-relay/*`, `kiro-delegate-*`) for live briefs, `events.jsonl` tool activity (`reading`, `typing`, `shell`), touched files, exit codes, and failure diagnostics (`failed`, `timeout`, `stalled`).
 - **2D Pixel-Art Virtual Office:**
-  - Each AI CLI gets a dedicated pixel workstation with dual glowing monitors and a desk nameplate.
-  - Active minions sit at their desks typing, reading, or flashing red `!` alerts on failures/timeouts; idle minions stroll down to the break lounge couch and coffee bar.
-  - Live delegations render animated dashed arcs and flying packets between desks.
+  - Select a robot at its laptop or use the fleet buttons to inspect runs, quotas and progression. Idle robots stay at their stations. The lounge cat naps through the night shift.
+  - Animated envelopes follow active handoffs. The studio respects the browser’s reduced motion setting.
+  - Open **Agent settings** with the gear to show or hide built-in CLI tools across the studio, graph and history. Preferences stay in this browser. Hiding an agent leaves monitoring, alerts and saved history intact.
+  - Switch between light and dark themes with the sun or moon. Collapse the inspector for more floor space. Select **Overview**, **Run** or **Activity** for agent details, transcripts or fleet events.
+  - **Alerts** controls in-app notifications, chimes and browser popups. Only reported outcomes trigger run alerts, even when watching an agent. Unconfirmed process exits appear in Activity after a ten-second grace period. Remember’s isolated Claude summarizers are ignored.
+  - Standalone CLI sessions show the requested model when a model flag is visible. Process snapshots are sampled every 1.5 seconds. Very short commands may be missed and process disappearance alone cannot establish the exit status. Use the event API or relay artifacts for durable results.
 - **Delegation Graph & Run History:** Interactive SVG node-edge graph + searchable/filterable run history table with persistent local history (`~/.local/share/agent-minions/history.jsonl`).
 - **Star-Office-Compatible Push API + Demo Mode:** Includes `POST /api/status` (compatible with Star Office UI clients), `POST /api/events` for structured delegation hooks, and a built-in Demo Mode simulator.
 
@@ -83,6 +86,7 @@ npm start -- --port 4747 --host 127.0.0.1 --demo
 - `--port <number>`: Port to listen on (default: `4747`, or `PORT` env var)
 - `--host <addr>`: Host to bind (default: `127.0.0.1`)
 - `--demo`: Start with Demo Mode enabled to preview simulated multi-AI delegations
+- `AGENT_MINIONS_ALLOWED_HOSTS` (env var): Extra host names the dashboard may be opened with, comma-separated. `localhost` and IP addresses always work; other names are refused to block DNS rebinding.
 - `--data-dir <path>`: Custom directory for `history.jsonl` (default: `~/.local/share/agent-minions`)
 
 ---

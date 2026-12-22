@@ -48,7 +48,7 @@ export const DelegationGraph: React.FC<DelegationGraphProps> = ({
       list.unshift({
         id: "user",
         name: "Terminal / User",
-        color: "#9E9587",
+        color: "var(--text-muted)",
         state: "idle",
         active: 0,
         completed: 0,
@@ -91,9 +91,8 @@ export const DelegationGraph: React.FC<DelegationGraphProps> = ({
       <div className="graph-wrap">
         <div className="filter-bar" style={{ marginBottom: 0 }}>
           <div>
-            <strong style={{ fontSize: 13.5 }}>Cross-AI Delegation Graph</strong>
-            <span style={{ marginLeft: 10, color: "var(--text-muted)" }}>
-              Click any edge to inspect the brief, touched files, or error logs
+            <span style={{ color: "var(--text-muted)" }}>
+              Select a connection to inspect its run.
             </span>
           </div>
           <div style={{ display: "flex", gap: 8 }}>
@@ -102,7 +101,7 @@ export const DelegationGraph: React.FC<DelegationGraphProps> = ({
               className={`btn ${!activeOnly ? "btn-amber" : ""}`}
               onClick={() => setActiveOnly(false)}
             >
-              All Recent ({edges.length})
+              Recent ({Math.min(24,edges.length)})
             </button>
             <button
               type="button"
@@ -179,14 +178,14 @@ export const DelegationGraph: React.FC<DelegationGraphProps> = ({
                       width={104}
                       height={20}
                       rx={3}
-                      fill={selected ? "#2E2B26" : "#1C1B18"}
+                      fill={selected ? "var(--bg-tile)" : "var(--bg)"}
                       stroke={stroke}
                       strokeWidth={selected ? 1.5 : 1}
                     />
                     <text
                       textAnchor="middle"
                       dominantBaseline="central"
-                      fill="#F5EFE6"
+                      fill="var(--text)"
                       fontSize="10"
                       fontFamily="ui-monospace, monospace"
                     >
@@ -219,19 +218,19 @@ export const DelegationGraph: React.FC<DelegationGraphProps> = ({
                     width={136}
                     height={56}
                     rx={5}
-                    fill="#25231F"
+                    fill="var(--bg-elev)"
                     stroke={stroke}
                     strokeWidth={2}
                   />
                   <circle cx={-50} cy={-8} r={5} fill={node.color} />
-                  <text x={-38} y={-4} fill="#F5EFE6" fontSize="12" fontWeight="700">
+                  <text x={-38} y={-4} fill="var(--text)" fontSize="12" fontWeight="700">
                     {node.name}
                   </text>
                   <text
                     x={0}
                     y={14}
                     textAnchor="middle"
-                    fill="#9E9587"
+                    fill="var(--text-muted)"
                     fontSize="10"
                     fontFamily="ui-monospace, monospace"
                   >

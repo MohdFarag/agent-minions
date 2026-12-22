@@ -82,6 +82,7 @@ export const RunHistoryTable: React.FC<RunHistoryTableProps> = ({
             <option value="failed">Failed</option>
             <option value="timeout">Timeout</option>
             <option value="stalled">Stalled</option>
+            <option value="unavailable">Unavailable</option>
           </select>
           <select
             className="select-input"
@@ -121,7 +122,7 @@ export const RunHistoryTable: React.FC<RunHistoryTableProps> = ({
               const watching = isWatchingTask(task.id);
               return (
                 <tr
-                  key={task.id}
+                  key={task.id} tabIndex={0} onKeyDown={e=>{if(e.key==="Enter" && e.target===e.currentTarget)onSelectTask(task.id)}}
                   className={selectedTaskId === task.id ? "selected-row" : undefined}
                   onClick={() => onSelectTask(task.id)}
                 >
@@ -144,7 +145,7 @@ export const RunHistoryTable: React.FC<RunHistoryTableProps> = ({
                   <td style={{ maxWidth: 300 }}>
                     <div>{task.briefSummary}</div>
                     {task.errorMessage && (
-                      <div style={{ color: "#f3a39e", fontSize: 11, marginTop: 3 }}>
+                      <div style={{ color: "var(--vermilion)", fontSize: 11, marginTop: 3 }}>
                         {task.errorMessage.slice(0, 120)}
                       </div>
                     )}

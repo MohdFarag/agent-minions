@@ -108,13 +108,37 @@ describe("progression", () => {
       },
     });
 
-    expect(pickEmployeeOfTheDay([baseAgent("claude", 0, 0), baseAgent("agy", 0, 0)])).toBeNull();
+    const now = new Date(2026, 11, 7, 18, 0, 0);
+    const today = new Date(2026, 11, 7, 9, 0, 0).toISOString();
+    const yesterday = new Date(2026, 11, 6, 9, 0, 0).toISOString();
+    const done = (agentId: string, at: string, source: DelegationTask["source"] = "relay") =>
+      makeTask({ agentId, startedAt: at, finishedAt: at, source });
+
+    const agents = [baseAgent("claude", 2, 300), baseAgent("agy", 5, 900), baseAgent("codex", 9, 1200, false)];
+    expect(pickEmployeeOfTheDay(agents, [], now)).toBeNull();
     expect(
-      pickEmployeeOfTheDay([
-        baseAgent("claude", 2, 300),
-        baseAgent("agy", 5, 900),
-        baseAgent("codex", 9, 1200, false),
-      ]),
-    ).toBe("agy");
+      pickEmployeeOfTheDay(
+        agents,
+        [
+          // agy has more all-time wins, but only claude finished real work today.
+          done("agy", yesterday),
+          done("agy", yesterday),
+          done("agy", today, "demo"),
+          done("claude", today),
+          done("codex", today), // not installed
+          done("codex", today),
+        ],
+        now,
+      ),
+    ).toBe("claude");
+  });
+
+  it("ignores demo tasks and adds XP from trimmed history", () => {
+    const tasks = [
+      makeTask({ agentId: "agy", source: "demo" }),
+      makeTask({ agentId: "agy" }),
+    ];
+    expect(computeProgression(tasks, "agy").xp).toBe(100);
+    expect(computeProgression(tasks, "agy", 500).xp).toBe(600);
   });
 });

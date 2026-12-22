@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { accessSync, constants as fsConstants, existsSync, readFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -206,30 +206,56 @@ async function runCli(
   binPath: string,
   args: string[],
   timeoutMs = 3500,
-): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number | null }> {
+): Promise<{
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  /** The CLI never gave an answer (timed out, killed, or could not start). */
+  inconclusive: boolean;
+}> {
   try {
     const { stdout, stderr } = await execFileAsync(binPath, args, {
       timeout: timeoutMs,
       maxBuffer: 1024 * 512,
       env: { ...process.env, NO_COLOR: "1" },
     });
-    return { ok: true, stdout: String(stdout || ""), stderr: String(stderr || ""), exitCode: 0 };
+    return {
+      ok: true,
+      stdout: String(stdout || ""),
+      stderr: String(stderr || ""),
+      exitCode: 0,
+      inconclusive: false,
+    };
   } catch (err: unknown) {
-    const e = err as { stdout?: string; stderr?: string; code?: number | string };
+    const e = err as {
+      stdout?: string;
+      stderr?: string;
+      code?: number | string;
+      killed?: boolean;
+      signal?: string | null;
+    };
     return {
       ok: false,
       stdout: String(e?.stdout || ""),
       stderr: String(e?.stderr || ""),
       exitCode: typeof e?.code === "number" ? e.code : 1,
+      inconclusive: Boolean(e?.killed || e?.signal || typeof e?.code === "string"),
     };
   }
 }
 
-function parseVersion(raw: string, mode?: "first-line" | "colon-prefix"): string | null {
+const ERROR_LINE_RE = /\b(error|exception|failed|fatal|denied|panic|traceback)\b|^at\s/i;
+
+/**
+ * First line that looks like a version: it has a digit and is not an error. A CLI that fails
+ * to start (e.g. cannot write its log on a read-only home) prints an error, not a version.
+ */
+export function parseVersion(raw: string, mode?: "first-line" | "colon-prefix"): string | null {
   const line = raw
     .split(/\r?\n/)
     .map((l) => l.trim())
-    .find(Boolean);
+    .find((l) => l && /\d/.test(l) && !ERROR_LINE_RE.test(l));
   if (!line) return null;
   if (mode === "colon-prefix") {
     const idx = line.indexOf(":");
@@ -274,7 +300,31 @@ export function loadFleetLanes(cwd?: string): FleetLane[] {
   return Array.from(lanesMap.values());
 }
 
-export async function discoverFleet(cwd?: string): Promise<{
+/**
+ * Version and auth probes start each CLI twice, which is slow and shows up as process noise.
+ * Their answers rarely change, so reuse them until the binary changes or the TTL passes.
+ */
+const PROBE_TTL_MS = 10 * 60_000;
+const probeCache = new Map<
+  string,
+  { at: number; version: string | null; authenticated: boolean | null }
+>();
+
+function probeCacheKey(specId: string, binPath: string): string {
+  let mtime = 0;
+  try {
+    mtime = statSync(binPath).mtimeMs;
+  } catch {
+    // keep 0
+  }
+  return `${specId}:${binPath}:${mtime}`;
+}
+
+/** force: re-run the version/auth probes (e.g. the user pressed Refresh). */
+export async function discoverFleet(
+  cwd?: string,
+  options: { force?: boolean } = {},
+): Promise<{
   agents: AgentInfo[];
   lanes: FleetLane[];
 }> {
@@ -289,8 +339,16 @@ export async function discoverFleet(cwd?: string): Promise<{
     let version: string | null = null;
     let authenticated: boolean | null = null;
 
-    if (binPath) {
+    const cacheKey = binPath ? probeCacheKey(spec.id, binPath) : null;
+    const cached = cacheKey ? probeCache.get(cacheKey) : undefined;
+    let probeFailed = false;
+    const useCache = Boolean(cached && !options.force && Date.now() - cached.at < PROBE_TTL_MS);
+    if (cached && useCache) {
+      version = cached.version;
+      authenticated = cached.authenticated;
+    } else if (binPath) {
       const verRes = await runCli(binPath, spec.versionArgs);
+      probeFailed = verRes.inconclusive;
       const combinedVer = `${verRes.stdout}\n${verRes.stderr}`;
       if (verRes.ok || combinedVer.trim()) {
         version = parseVersion(combinedVer, spec.versionMode);
@@ -298,6 +356,7 @@ export async function discoverFleet(cwd?: string): Promise<{
 
       if (spec.authProbe) {
         const authRes = await runCli(binPath, spec.authProbe.args);
+        probeFailed ||= authRes.inconclusive;
         const combined = `${authRes.stdout}\n${authRes.stderr}`;
         if (spec.authProbe.jsonField) {
           try {
@@ -309,7 +368,8 @@ export async function discoverFleet(cwd?: string): Promise<{
             authenticated = null;
           }
         } else if (spec.authProbe.exitCodeAuth) {
-          authenticated = authRes.ok;
+          // A timeout says nothing about sign-in; only a real exit code does.
+          authenticated = authRes.inconclusive ? null : authRes.ok;
         } else {
           if (spec.authProbe.failPattern?.test(combined)) {
             authenticated = false;
@@ -320,6 +380,11 @@ export async function discoverFleet(cwd?: string): Promise<{
           }
         }
       }
+    }
+
+    // Never cache a probe that timed out: it would pin a wrong answer for the whole TTL.
+    if (cacheKey && !useCache && !probeFailed) {
+      probeCache.set(cacheKey, { at: Date.now(), version, authenticated });
     }
 
     const agentLanes = lanes.filter((l) => l.implementer === spec.id).map((l) => l.name);

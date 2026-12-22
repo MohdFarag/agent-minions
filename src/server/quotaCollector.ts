@@ -12,6 +12,7 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { normalizeQuota } from "./validation.js";
 import type { AgentInfo, AgentQuota, DelegationTask, QuotaWindow } from "../shared/types.js";
 
 const execFileAsync = promisify(execFile);
@@ -70,39 +71,42 @@ export function parseAgyUsage(stdout: string): AgentQuota | null {
   };
 }
 
-function findLatestCodexSessionFile(sessionsDir: string): string | null {
-  if (!existsSync(sessionsDir)) return null;
-  let bestPath: string | null = null;
-  let bestMtime = 0;
+/**
+ * Newest Codex rollout files. Sessions live under sessions/YYYY/MM/DD, so walking names in
+ * descending order reaches the newest days first and the walk stops once it has enough,
+ * instead of visiting every session ever recorded.
+ */
+function findRecentCodexSessionFiles(sessionsDir: string, limit = 8): string[] {
+  if (!existsSync(sessionsDir)) return [];
+  const found: Array<{ path: string; mtimeMs: number }> = [];
 
   const walk = (dir: string, depth: number) => {
-    if (depth > 4) return;
+    if (depth > 4 || found.length >= limit) return;
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
+    entries.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
     for (const ent of entries) {
       const full = join(dir, ent.name);
-      if (ent.isDirectory()) {
-        walk(full, depth + 1);
-      } else if (ent.isFile() && /^rollout-.*\.jsonl$/.test(ent.name)) {
+      if (ent.isFile() && /^rollout-.*\.jsonl$/.test(ent.name)) {
         try {
-          const st = statSync(full);
-          if (st.mtimeMs > bestMtime) {
-            bestMtime = st.mtimeMs;
-            bestPath = full;
-          }
+          found.push({ path: full, mtimeMs: statSync(full).mtimeMs });
         } catch {
           // ignore
         }
       }
     }
+    for (const ent of entries) {
+      if (found.length >= limit) return;
+      if (ent.isDirectory()) walk(join(dir, ent.name), depth + 1);
+    }
   };
 
   walk(sessionsDir, 0);
-  return bestPath;
+  return found.sort((a, b) => b.mtimeMs - a.mtimeMs).map((f) => f.path);
 }
 
 function readFileTail(filePath: string, maxBytes = 128 * 1024): string {
@@ -123,12 +127,18 @@ function readFileTail(filePath: string, maxBytes = 128 * 1024): string {
   }
 }
 
-export function readCodexQuota(hostHome: string): AgentQuota | null {
+export function readCodexQuota(hostHome: string, now: number = Date.now()): AgentQuota | null {
   const codexHome = process.env.CODEX_HOME || join(hostHome, ".codex");
-  const latestFile = findLatestCodexSessionFile(join(codexHome, "sessions"));
-  if (!latestFile) return null;
+  // The newest session may not have reported rate limits yet, so look a few sessions back.
+  for (const file of findRecentCodexSessionFiles(join(codexHome, "sessions"))) {
+    const quota = readCodexQuotaFromFile(file, now);
+    if (quota) return quota;
+  }
+  return null;
+}
 
-  const tail = readFileTail(latestFile, 128 * 1024);
+function readCodexQuotaFromFile(filePath: string, now: number): AgentQuota | null {
+  const tail = readFileTail(filePath, 128 * 1024);
   if (!tail) return null;
 
   const lines = tail.split(/\r?\n/).reverse();
@@ -166,13 +176,16 @@ export function readCodexQuota(hostHome: string): AgentQuota | null {
         win?: { used_percent?: number; window_minutes?: number; resets_at?: number } | null,
       ) => {
         if (!win || typeof win.used_percent !== "number") return;
-        const used = Math.max(0, Math.min(100, Math.round(win.used_percent)));
+        const resetsAtMs =
+          typeof win.resets_at === "number" && win.resets_at > 1_000_000_000
+            ? win.resets_at * 1000
+            : null;
+        // Once the reset time has passed, the recorded usage is stale: the window is full again.
+        const hasReset = resetsAtMs !== null && resetsAtMs <= now;
+        const used = hasReset ? 0 : Math.max(0, Math.min(100, Math.round(win.used_percent)));
         const rem = 100 - used;
         const hrs = win.window_minutes ? Math.round(win.window_minutes / 60) : null;
-        const resetsAt =
-          typeof win.resets_at === "number" && win.resets_at > 1_000_000_000
-            ? new Date(win.resets_at * 1000).toISOString()
-            : null;
+        const resetsAt = resetsAtMs !== null && !hasReset ? new Date(resetsAtMs).toISOString() : null;
         windows.push({
           label: hrs ? `${hrs}h Window` : label,
           remainingPct: rem,
@@ -185,12 +198,16 @@ export function readCodexQuota(hostHome: string): AgentQuota | null {
       pushWindow("Secondary", rl.secondary);
 
       if (windows.length === 0) continue;
-      const primaryRemainingPct = windows[0].remainingPct;
+      // The tightest window is what limits work (e.g. weekly exhausted while 5h is fine).
+      const tightest = windows.reduce((min, w) =>
+        (w.remainingPct ?? 100) < (min.remainingPct ?? 100) ? w : min,
+      );
+      const primaryRemainingPct = tightest.remainingPct ?? null;
       return {
         source: "session",
         updatedAt: new Date().toISOString(),
         primaryRemainingPct,
-        summary: `${primaryRemainingPct}% left (${windows[0].label})`,
+        summary: `${primaryRemainingPct}% left (${tightest.label})`,
         windows,
       };
     } catch {
@@ -306,8 +323,14 @@ export function readQuotaCacheFile(hostHome: string): Record<string, AgentQuota>
   for (const path of candidates) {
     if (!existsSync(path)) continue;
     try {
-      const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, AgentQuota>;
-      if (raw && typeof raw === "object") return raw;
+      const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
+      if (!raw || typeof raw !== "object") continue;
+      const quotas: Record<string, AgentQuota> = {};
+      for (const [agentId, value] of Object.entries(raw)) {
+        const quota = normalizeQuota(value);
+        if (quota) quotas[agentId] = quota;
+      }
+      return quotas;
     } catch {
       // ignore malformed cache
     }

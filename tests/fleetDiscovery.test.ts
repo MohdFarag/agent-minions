@@ -86,3 +86,17 @@ describe("fleetDiscovery Docker host overrides", () => {
     expect(claude?.lanes).toEqual(["review"]);
   }, 15_000);
 });
+
+describe("parseVersion", () => {
+  it("ignores error output and keeps real version lines", async () => {
+    const { parseVersion } = await import("../src/server/fleetDiscovery.js");
+    expect(
+      parseVersion(
+        "PlatformError: Unknown: FileSystem.open (/home/u/.local/share/opencode/log/opencode.log)\n    at Np (/$bunfs/root/chunk.js:2:8606)",
+      ),
+    ).toBeNull();
+    expect(parseVersion("opencode v2.4.3")).toBe("opencode v2.4.3");
+    expect(parseVersion("\nGitHub Copilot CLI 1.0.121\n")).toBe("GitHub Copilot CLI 1.0.121");
+    expect(parseVersion("1.5.25: notes", "colon-prefix")).toBe("1.5.25");
+  });
+});

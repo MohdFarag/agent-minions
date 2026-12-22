@@ -140,7 +140,7 @@ describe("MonitorStore alerts and history", () => {
     expect(alerts[0].relatedTaskIds).toEqual(["relay:4242"]);
   });
 
-  it("reports a vanished interactive process as exited with unknown status", () => {
+  it("records unknown exits as activity without a failure or completion notification", () => {
     vi.useFakeTimers();
     const store = new MonitorStore({ dataDir: tempDir("am-fix-proc-") });
     const alerts: NotificationAlert[] = [];
@@ -161,9 +161,14 @@ describe("MonitorStore alerts and history", () => {
 
     vi.advanceTimersByTime(11_000);
     store.emitNow();
-    expect(alerts).toHaveLength(1);
-    expect(alerts[0].title).toContain("exited");
-    expect(alerts[0].body).toContain("exit status unknown");
+    store.emitNow();
+    expect(alerts).toHaveLength(0);
+    const snap = store.getSnapshot();
+    expect(snap.events.filter(e => e.type === "process_exit")).toEqual([
+      expect.objectContaining({level: "info", agentId: "claude"}),
+    ]);
+    expect(snap.summary.failedTasks).toBe(0);
+    expect(snap.summary.completedTasks).toBe(0);
   });
 
   it("alerts when /api/status goes idle and links the running task ID", () => {
@@ -233,5 +238,83 @@ describe("artifact reading", () => {
     );
     const parsed = parseRelayArtifactDir(run);
     expect(parsed?.briefSummary).toBe("Real title");
+  });
+});
+
+describe("retired history", () => {
+  it("keeps XP and stats when old tasks are trimmed, without double counting after restart", () => {
+    const dataDir = tempDir("am-fix-retire-");
+    const store = new MonitorStore({ dataDir });
+    const empty = { relays: [], standalone: [], workspaceDirs: [] };
+    const base = Date.parse("2026-12-01T00:00:00Z");
+    for (let i = 0; i < 160; i++) {
+      store.updateProcessesAndArtifacts(empty, [
+        artifact(`/tmp/delegate-relay/r-${i}`, "completed", {
+          startedAt: new Date(base + i * 60_000).toISOString(),
+          finishedAt: new Date(base + i * 60_000).toISOString(),
+        }),
+      ]);
+    }
+    const before = store.getSnapshot().agents.find((a) => a.id === "codex")!;
+    expect(before.stats.completed).toBe(160);
+    expect(before.progression?.xp).toBe(160 * 100);
+
+    const reloaded = new MonitorStore({ dataDir }).getSnapshot().agents.find((a) => a.id === "codex")!;
+    expect(reloaded.stats.completed).toBe(160);
+    expect(reloaded.progression?.xp).toBe(160 * 100);
+    const again = new MonitorStore({ dataDir }).getSnapshot().agents.find((a) => a.id === "codex")!;
+    expect(again.progression?.xp).toBe(160 * 100);
+  });
+});
+
+describe("third review fixes", () => {
+  it("does not alert when a task misses one scan and comes back running", () => {
+    vi.useFakeTimers();
+    const store = new MonitorStore({ dataDir: tempDir("am-fix-blip-") });
+    const alerts: NotificationAlert[] = [];
+    store.on("notification", (a: NotificationAlert) => alerts.push(a));
+    const withRelay = { relays: [relay({})], standalone: [], workspaceDirs: [] };
+
+    store.updateProcessesAndArtifacts(withRelay, []);
+    store.emitNow();
+    store.updateProcessesAndArtifacts({ relays: [], standalone: [], workspaceDirs: [] }, []);
+    store.emitNow();
+    store.updateProcessesAndArtifacts(withRelay, []);
+    store.emitNow();
+    vi.advanceTimersByTime(15_000);
+    store.emitNow();
+
+    expect(alerts).toHaveLength(0);
+  });
+
+  it("marks a run with no result.json, no relay, and no recent writes as stalled", () => {
+    const store = new MonitorStore({ dataDir: tempDir("am-fix-dead-") });
+    const empty = { relays: [], standalone: [], workspaceDirs: [] };
+    const old = Date.now() - 30 * 60_000;
+    const dead = artifact("/tmp/kiro-delegate-dead", "running", {
+      agentId: "kiro",
+      startedAt: new Date(old).toISOString(),
+      finishedAt: null,
+      lastActivityMs: old,
+    });
+    const live = artifact("/tmp/kiro-delegate-live", "running", {
+      agentId: "kiro",
+      finishedAt: null,
+      lastActivityMs: Date.now(),
+    });
+
+    store.updateProcessesAndArtifacts(empty, [dead, live]);
+    const tasks = store.getSnapshot().tasks;
+    expect(tasks.find((t) => t.id === "artifact:/tmp/kiro-delegate-dead")?.status).toBe("stalled");
+    expect(tasks.find((t) => t.id === "artifact:/tmp/kiro-delegate-live")?.status).toBe("running");
+
+    // A quiet run that still has its relay process stays running.
+    store.updateProcessesAndArtifacts(
+      { relays: [relay({ agentId: "kiro", outDir: "/tmp/kiro-delegate-dead" })], standalone: [], workspaceDirs: [] },
+      [dead],
+    );
+    expect(
+      store.getSnapshot().tasks.find((t) => t.id === "artifact:/tmp/kiro-delegate-dead")?.status,
+    ).toBe("running");
   });
 });

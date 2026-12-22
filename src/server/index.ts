@@ -63,20 +63,35 @@ Usage:
   });
   const demo = new DemoSimulator(store);
 
-  const refreshQuotas = async () => {
+  /** Runs fn at most once at a time; callers during a run share its promise. */
+  const singleFlight = <A extends unknown[]>(fn: (...args: A) => Promise<void>) => {
+    let inFlight: Promise<void> | null = null;
+    return (...args: A): Promise<void> => {
+      if (!inFlight) {
+        inFlight = fn(...args).finally(() => {
+          inFlight = null;
+        });
+      }
+      return inFlight;
+    };
+  };
+
+  const refreshQuotas = singleFlight(async () => {
     const quotas = await collectAllQuotas({
       agents: store.getFleetAgents(),
       tasks: store.getTasksForQuota(),
       pushedQuotas: store.getPushedQuotas(),
     });
     store.setQuotas(quotas);
-  };
+  });
 
-  const refreshFleet = async () => {
-    const { agents, lanes } = await discoverFleet(workCwd);
+  const refreshFleet = singleFlight(async (force: boolean = false) => {
+    const { agents, lanes } = await discoverFleet(workCwd, { force });
     store.setFleet(agents, lanes);
-    await refreshQuotas();
-  };
+    // Quotas have their own 60s timer; re-reading them on every 30s fleet check ran
+    // `agy usage` about every 20s. Only a manual Refresh re-reads them here.
+    if (force) await refreshQuotas();
+  });
 
   await refreshFleet();
   if (values.demo) {
@@ -89,6 +104,8 @@ Usage:
     scanning = true;
     try {
       const procRes = await scanProcesses();
+      // A failed `ps` must not look like every agent stopped at once.
+      if (!procRes) return;
       const extraDirs = procRes.relays
         .map((r) => r.outDir)
         .filter((d): d is string => Boolean(d));
@@ -110,13 +127,14 @@ Usage:
     fn().catch((err) => console.error(`[agent-minions] ${label} failed:`, err));
   };
   const pollTimer = setInterval(safely("scan", pollNow), 1500);
-  const fleetTimer = setInterval(safely("fleet refresh", refreshFleet), 30_000);
+  const fleetTimer = setInterval(safely("fleet refresh", () => refreshFleet()), 30_000);
   const quotaTimer = setInterval(safely("quota refresh", refreshQuotas), 60_000);
 
   const handle = await startHttpServer({
     store,
     demo,
-    onRefreshFleet: refreshFleet,
+    // The Refresh button re-runs the version/auth probes instead of using the cache.
+    onRefreshFleet: () => refreshFleet(true),
     clientDistDir: resolveClientDistDir(),
     host,
     port,
